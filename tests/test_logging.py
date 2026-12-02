@@ -1,3 +1,4 @@
+import io
 import json
 import logging
 from uuid import uuid4
@@ -119,3 +120,116 @@ def test_free_text_leaves_an_ordinary_reference_alone() -> None:
         "under the planned-maintenance-window-procedure-for-sandbox-checks runbook."
     )
     assert redact_free_text(text) == text
+
+
+def _logged_lines(log) -> list[dict]:
+    """Run ``log(logger)`` through the production handler setup and parse each JSON line."""
+
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    handler.addFilter(SecretScrubber())
+    handler.setFormatter(JsonFormatter())
+    logger = logging.getLogger(f"tests.logging.{uuid4().hex}")
+    logger.propagate = False
+    logger.addHandler(handler)
+    try:
+        log(logger)
+    finally:
+        logger.removeHandler(handler)
+    return [json.loads(line) for line in stream.getvalue().splitlines()]
+
+
+def _read_order_row() -> None:
+    raise KeyError("client_order_id=7f3c2a91-0b5e-4d1a-9c77-2e8f0a6b4d13")
+
+
+def _store_fill() -> None:
+    try:
+        _read_order_row()
+    except KeyError as exc:
+        raise RuntimeError("api_key=SECRETVALUE123 token=hunter2 could not save") from exc
+
+
+def test_a_logged_exception_names_its_type_causes_and_where_it_was_raised() -> None:
+    def log(logger: logging.Logger) -> None:
+        try:
+            _store_fill()
+        except RuntimeError:
+            logger.exception("fill step failed")
+
+    (line,) = _logged_lines(log)
+
+    assert line["message"] == "fill step failed"
+    assert line["exception"]["type"] == "RuntimeError"
+    assert line["exception"]["causes"] == ["KeyError"]
+    where = line["exception"]["at"]
+    assert where.startswith("tests/test_logging.py:") and where.endswith(" _store_fill")
+
+
+def test_a_logged_exception_never_shows_its_message_or_traceback() -> None:
+    def log(logger: logging.Logger) -> None:
+        try:
+            _store_fill()
+        except RuntimeError:
+            logger.exception("fill step failed")
+
+    output = json.dumps(_logged_lines(log))
+
+    for leaked in ("SECRETVALUE123", "hunter2", "7f3c2a91", "could not save", "Traceback"):
+        assert leaked not in output
+
+
+def test_the_location_is_the_innermost_project_frame_not_the_library() -> None:
+    def parse_settings() -> None:
+        json.loads("{")
+
+    def log(logger: logging.Logger) -> None:
+        try:
+            parse_settings()
+        except ValueError:
+            logger.warning("settings unreadable", exc_info=True)
+
+    (line,) = _logged_lines(log)
+
+    assert line["exception"]["type"] == "json.decoder.JSONDecodeError"
+    assert line["exception"]["at"].endswith(" parse_settings")
+    assert "causes" not in line["exception"]
+
+
+def test_a_cause_chain_that_loops_is_bounded() -> None:
+    first = ValueError("first")
+    second = RuntimeError("second")
+    first.__cause__ = second
+    second.__cause__ = first
+
+    def log(logger: logging.Logger) -> None:
+        try:
+            raise first
+        except ValueError:
+            logger.exception("looped")
+
+    (line,) = _logged_lines(log)
+
+    assert line["exception"]["type"] == "ValueError"
+    assert line["exception"]["causes"] == ["RuntimeError"]
+
+
+def test_lines_without_an_exception_are_unchanged() -> None:
+    record = logging.LogRecord("tests", logging.INFO, __file__, 1, "plain %s", ("line",), None)
+    expected = {
+        "timestamp": JsonFormatter().formatTime(record, "%Y-%m-%dT%H:%M:%S%z"),
+        "level": "INFO",
+        "logger": "tests",
+        "message": "plain line",
+    }
+
+    assert JsonFormatter().format(record) == json.dumps(expected, sort_keys=True)
+
+    def log(logger: logging.Logger) -> None:
+        logger.error("no exception here", exc_info=False)
+        try:
+            raise RuntimeError("handled")
+        except RuntimeError:
+            logger.error("handled without exc_info")
+
+    assert all("exception" not in line for line in _logged_lines(log))

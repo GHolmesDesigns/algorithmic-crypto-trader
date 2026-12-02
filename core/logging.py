@@ -8,6 +8,8 @@ import logging
 import re
 import sys
 from collections.abc import Iterable, Mapping
+from pathlib import Path
+from types import TracebackType
 from typing import Any
 from uuid import UUID
 
@@ -136,7 +138,71 @@ class JsonFormatter(logging.Formatter):
         extra = getattr(record, "event", None)
         if extra is not None:
             payload["event"] = scrub_secrets(extra)
+        exception = describe_logged_exception(record.exc_info)
+        if exception is not None:
+            payload["exception"] = exception
         return json.dumps(payload, default=str, sort_keys=True)
+
+
+_MAX_EXCEPTION_CHAIN = 5
+_PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+
+def describe_logged_exception(exc_info: Any) -> dict[str, Any] | None:
+    """What failed and where, without the exception's message, traceback text or values.
+
+    Messages can echo stored data such as order identifiers, so only class names and the
+    code location are kept: the exception's type, the types of the exceptions that led to
+    it, and the innermost frame of this project's code that it passed through.
+    """
+
+    if not isinstance(exc_info, tuple) or len(exc_info) != 3:
+        return None
+    error = exc_info[1]
+    if not isinstance(error, BaseException):
+        return None
+    chain: list[str] = []
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen and len(chain) < _MAX_EXCEPTION_CHAIN:
+        seen.add(id(current))
+        chain.append(_exception_name(current))
+        current = current.__cause__ or (
+            None if current.__suppress_context__ else current.__context__
+        )
+    described: dict[str, Any] = {"type": chain[0]}
+    if len(chain) > 1:
+        described["causes"] = chain[1:]
+    location = _raised_at(error.__traceback__)
+    if location is not None:
+        described["at"] = location
+    return described
+
+
+def _exception_name(error: BaseException) -> str:
+    kind = type(error)
+    if kind.__module__ == "builtins":
+        return kind.__qualname__
+    return f"{kind.__module__}.{kind.__qualname__}"
+
+
+def _raised_at(trace: TracebackType | None) -> str | None:
+    """``path:line function`` of the innermost project frame, else of the innermost frame."""
+
+    innermost: str | None = None
+    project: str | None = None
+    while trace is not None:
+        code = trace.tb_frame.f_code
+        path = Path(code.co_filename)
+        try:
+            relative = path.resolve().relative_to(_PROJECT_ROOT)
+        except (OSError, ValueError):
+            relative = None
+        if relative is not None and not {"site-packages", "dist-packages"} & set(relative.parts):
+            project = f"{relative.as_posix()}:{trace.tb_lineno} {code.co_name}"
+        innermost = f"{path.name}:{trace.tb_lineno} {code.co_name}"
+        trace = trace.tb_next
+    return project or innermost
 
 
 def configure_logging(level: str = "INFO") -> None:

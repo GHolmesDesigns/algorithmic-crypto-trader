@@ -24,6 +24,15 @@ are persisted before provider submission. A disconnect drops its in-progress
 bucket, gap-fills only closed buckets through bounded REST pages, and resumes
 without replaying a stale signal.
 
+Coinbase's candle endpoint also returns the bucket that starts at the request's
+end, which during a gap fill is the bucket still in progress. Seconds after a
+five-minute boundary its prices can briefly break the candle rules (for example
+a high below the open). The REST client skips any bucket outside the requested
+window before reading it, so that bucket can no longer fail the gap fill. Before
+#198 it did: on 2026-12-02 at 18:40 UTC one such gap fill stopped the market-data
+task and halted trading. A closed bucket that cannot be read still fails the gap
+fill and halts, as below.
+
 Backtest, replay, and live modes do not start this runtime. This card does not
 change the live-mode guards or authorize Coinbase order placement.
 
@@ -37,6 +46,11 @@ change the live-mode guards or authorize Coinbase order placement.
 - Invalid runtime or alert configuration: startup fails before HTTP service.
 - Unexpected market-data task exit: the persistent kill switch trips to
   `HALTED`, the heartbeat becomes unhealthy, and a critical alert is routed.
+  The task does not restart itself: re-arming the kill switch alone does not
+  resume trading, and the app must be restarted to start the feed again. The
+  `paper market-data runtime stopped` log line carries an `exception` object
+  with the error type, the types that caused it, and the code location it was
+  raised from. The exception's message and traceback are never logged.
 - An unexpected exception escaping `TradingCycle` also trips `HALTED`; the
   alert requires broker-state review because submission may already have begun.
 - A trading-cycle halt routes a critical alert. Reconciliation divergence and

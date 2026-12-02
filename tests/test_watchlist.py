@@ -1268,3 +1268,36 @@ def test_the_app_registers_the_watchlist_routes(tmp_path) -> None:
     application = create_app(history_app(tmp_path).state.startup_settings)
     paths = {route.path for route in application.routes}
     assert {PATH, f"{PATH}/add", f"{PATH}/remove", f"{PATH}/reorder"} <= paths
+
+
+@pytest.mark.asyncio
+async def test_the_watch_feed_keeps_the_closed_bucket_when_coinbase_adds_the_open_one(
+    database,
+) -> None:
+    # At 12:07:30 the newest closed bucket is 12:00; Coinbase also returns 12:05, which is still
+    # open and briefly has a high below its open (#198).
+    closed = BUCKET - INTERVAL
+
+    def raw(opened_at: datetime, **prices: str) -> dict[str, str]:
+        values = {"open": "10", "high": "11", "low": "9", "close": "10.5", "volume": "3"}
+        values.update(prices)
+        return {"start": str(int(opened_at.timestamp())), **values}
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        body = {"candles": [raw(BUCKET, open="12", high="11.5"), raw(closed)]}
+        return httpx.Response(200, json=body, request=request)
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    feed, watchlist, store, _source, _clock = build_feed(
+        database, source=CoinbaseRESTClient(client=http)
+    )
+    watchlist.add("ETH-USD", role="operator", now=NOW)
+    store.upsert_many((make_candle("ETH-USD", closed - INTERVAL),))
+    try:
+        await feed.run_cycle()
+    finally:
+        await http.aclose()
+
+    status = feed.statuses["ETH-USD"]
+    assert (status.failures, status.last_error) == (0, None)
+    assert status.last_candle_at == closed
