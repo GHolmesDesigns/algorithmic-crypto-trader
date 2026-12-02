@@ -117,6 +117,14 @@ class CoinbaseRESTClient:
         *,
         granularity: str = "ONE_MINUTE",
     ) -> tuple[Candle, ...]:
+        """The candles whose bucket starts at or after ``start`` and before ``end``.
+
+        Coinbase also returns the bucket that starts at ``end``. When ``end`` is the start of
+        the current bucket, that one is still open: seconds after a boundary its prices can
+        briefly break the Candle rules (#198). It is skipped before parsing, so only buckets
+        the caller asked for are read, and any of those that cannot be read still fails.
+        """
+
         if start.tzinfo is None or end.tzinfo is None or end <= start:
             raise ValueError("candle bounds must be timezone-aware and end after start")
         if granularity not in GRANULARITY_SECONDS:
@@ -125,16 +133,13 @@ class CoinbaseRESTClient:
             seconds=GRANULARITY_SECONDS[granularity] * MAX_CANDLES_PER_REQUEST
         ):
             raise ValueError("candle request exceeds the bounded provider page size")
+        first, after_last = int(start.timestamp()), int(end.timestamp())
         self._circuit_breaker.before_request()
         await self._rate_limiter.acquire()
         try:
             response = await self._client.get(
                 f"{self._base_url}/market/products/{product_id}/candles",
-                params={
-                    "start": int(start.timestamp()),
-                    "end": int(end.timestamp()),
-                    "granularity": granularity,
-                },
+                params={"start": first, "end": after_last, "granularity": granularity},
             )
             response.raise_for_status()
             payload = response.json()
@@ -150,6 +155,8 @@ class CoinbaseRESTClient:
                     received_at=received_at,
                 )
                 for raw in raw_candles
+                # A missing or unreadable start fails here, as it did before parsing.
+                if first <= int(raw["start"]) < after_last
             )
             self._circuit_breaker.record_success()
             return tuple(sorted(normalized, key=lambda candle: candle.opened_at))

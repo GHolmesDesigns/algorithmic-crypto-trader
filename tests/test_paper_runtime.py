@@ -6,6 +6,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
+import httpx
 import pytest
 from api.alerts import AlertRouter
 from api.operator import OperatorState
@@ -16,6 +17,8 @@ from brokers.simulated import SimulatedBroker
 from core.disconnect import DisconnectReason
 from core.guards import CredentialScope, StartupGuardError, StartupSettings
 from core.models import Candle, MarketState, Quote, TradingMode
+from data.backfill import HistoricalCandleBackfiller
+from data.coinbase import CoinbaseRESTClient
 from data.storage import InMemoryCandleStore
 from data.stream import CoinbaseWebSocketIngestor
 from risk.kill_switch import KillSwitch
@@ -661,3 +664,105 @@ async def test_a_failed_disconnect_event_write_does_not_trip_the_kill_switch(tmp
     assert instance.operator.kill_switch.state.value == "running"
     assert instance.operator.snapshot.runtime_status != "failed"
     assert "market_data_stopped" not in [alert.condition for alert in sink.alerts]
+
+
+# The 2026-12-02 18:40 UTC halt (#198): one second after a bucket boundary the stream drops on an
+# unreadable candle, and Coinbase's gap-fill answer also carries the bucket that has just opened.
+BOUNDARY = T0 + INTERVAL * 9
+
+
+def _raw_candle(opened_at: datetime, **prices: str) -> dict[str, str]:
+    values = {"open": "60008", "high": "60010", "low": "60006", "close": "60009", "volume": "1"}
+    values.update(prices)
+    return {"start": str(int(opened_at.timestamp())), **values}
+
+
+# About a second old: the open is above every trade seen so far, which the Candle model rejects.
+JUST_OPENED = _raw_candle(BOUNDARY, open="60012", high="60010", low="60009", close="60010")
+
+
+class UnreadableCandleTransport:
+    """Sends one candle update the model rejects, as the WebSocket did at 18:40:00."""
+
+    async def send(self, _message: str) -> None:
+        return None
+
+    async def recv(self) -> str:
+        update = {**JUST_OPENED, "product_id": "BTC-USD"}
+        return json.dumps({"channel": "candles", "events": [{"candles": [update]}]})
+
+    async def close(self) -> None:
+        return None
+
+
+async def _replay_boundary_disconnect(tmp_path, monkeypatch, gap_fill_candles):
+    """Run the real stream and gap fill once; the second connection ends the run cleanly."""
+
+    clock = ScriptClock(BOUNDARY + timedelta(seconds=1))
+    requests: list[tuple[str, str]] = []
+
+    async def candles(request: httpx.Request) -> httpx.Response:
+        requests.append((request.url.params["start"], request.url.params["end"]))
+        return httpx.Response(200, json={"candles": gap_fill_candles}, request=request)
+
+    async def no_sleep(_delay: float) -> None:
+        return None
+
+    monkeypatch.setattr("data.stream.asyncio.sleep", no_sleep)
+    transports: list[Any] = [UnreadableCandleTransport()]
+    ingestor = CoinbaseWebSocketIngestor(
+        ("BTC-USD",), connect=lambda _url: _next(transports), clock=clock
+    )
+    instance, _cycle, sink = runtime(tmp_path, quote=None, ingestor=ingestor)
+    transports.append(ScriptedTransport(clock, 0, 0, stop=instance.stop_event))
+    # The stream emitted bucket 7; bucket 8 closed at the boundary but never arrived.
+    ingestor.last_candle_at["BTC-USD"] = T0 + INTERVAL * 7
+    http = httpx.AsyncClient(transport=httpx.MockTransport(candles))
+    instance.backfiller = HistoricalCandleBackfiller(
+        CoinbaseRESTClient(client=http), instance.store
+    )
+    try:
+        await instance._run()
+    finally:
+        await http.aclose()
+    return instance, sink, requests
+
+
+async def _next(transports: list[Any]) -> Any:
+    return transports.pop(0)
+
+
+@pytest.mark.asyncio
+async def test_a_gap_fill_that_also_returns_the_just_opened_bucket_keeps_trading_running(
+    tmp_path, monkeypatch
+) -> None:
+    closed = _raw_candle(T0 + INTERVAL * 8)
+    # Coinbase lists the newest bucket first and includes the one that starts at `end`.
+    instance, sink, requests = await _replay_boundary_disconnect(
+        tmp_path, monkeypatch, [JUST_OPENED, closed]
+    )
+
+    assert requests == [(str(int((T0 + INTERVAL * 8).timestamp())), str(int(BOUNDARY.timestamp())))]
+    assert instance.operator.kill_switch.state.value == "running"
+    assert instance.operator.snapshot.runtime_status != "failed"
+    assert "market_data_stopped" not in [alert.condition for alert in sink.alerts]
+    stored = instance.store.read("BTC-USD", "FIVE_MINUTE")
+    assert stored[-1].opened_at == T0 + INTERVAL * 8
+    assert BOUNDARY not in {candle.opened_at for candle in stored}
+    assert instance.ingestor.last_candle_at["BTC-USD"] == T0 + INTERVAL * 8
+
+
+@pytest.mark.asyncio
+async def test_a_closed_bucket_that_breaks_the_candle_rules_still_halts_trading(
+    tmp_path, monkeypatch
+) -> None:
+    broken = _raw_candle(T0 + INTERVAL * 8, open="60012", high="60010")
+    instance, sink, _requests = await _replay_boundary_disconnect(
+        tmp_path, monkeypatch, [JUST_OPENED, broken]
+    )
+
+    assert instance.operator.kill_switch.state.value == "halted"
+    assert instance.operator.snapshot.runtime_status == "failed"
+    assert "market_data_stopped" in [alert.condition for alert in sink.alerts]
+    stored = instance.store.read("BTC-USD", "FIVE_MINUTE")
+    assert stored[-1].opened_at == T0 + INTERVAL * 7

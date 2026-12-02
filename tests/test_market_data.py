@@ -462,3 +462,74 @@ def test_normalize_rejects_negative_volume() -> None:
             interval="ONE_MINUTE",
             received_at=NOW,
         )
+
+
+# Coinbase's candles endpoint also returns the bucket that starts at `end`; at a bucket boundary
+# that bucket is seconds old and its prices can briefly break the Candle rules (#198).
+FIVE = timedelta(minutes=5)
+
+
+def _raw(opened_at: datetime, **prices: str) -> dict[str, str]:
+    values = {"open": "100", "high": "102", "low": "99", "close": "101", "volume": "1"}
+    values.update(prices)
+    return {"start": str(int(opened_at.timestamp())), **values}
+
+
+def _client_returning(raw_candles: list[object]) -> CoinbaseRESTClient:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"candles": raw_candles}, request=request)
+
+    return CoinbaseRESTClient(client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+
+
+@pytest.mark.asyncio
+async def test_candles_outside_the_requested_window_are_never_parsed() -> None:
+    end = NOW + FIVE * 2
+    still_open = _raw(end, open="105", high="103")  # high below open: unreadable as a Candle
+    client = _client_returning(
+        [still_open, _raw(NOW + FIVE), _raw(NOW), _raw(NOW - FIVE, open="105", high="103")]
+    )
+    try:
+        candles = await client.get_candles("BTC-USD", NOW, end, granularity="FIVE_MINUTE")
+    finally:
+        await client._client.aclose()
+
+    assert [candle.opened_at for candle in candles] == [NOW, NOW + FIVE]
+
+
+@pytest.mark.asyncio
+async def test_a_candle_inside_the_window_that_breaks_the_rules_still_fails() -> None:
+    client = _client_returning([_raw(NOW + FIVE), _raw(NOW, open="105", high="103")])
+    try:
+        with pytest.raises(ValueError, match="high must be at least open"):
+            await client.get_candles("BTC-USD", NOW, NOW + FIVE * 2, granularity="FIVE_MINUTE")
+    finally:
+        await client._client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_a_candle_entry_without_a_start_time_still_fails() -> None:
+    entry = _raw(NOW)
+    del entry["start"]
+    client = _client_returning([entry])
+    try:
+        with pytest.raises(KeyError):
+            await client.get_candles("BTC-USD", NOW, NOW + FIVE, granularity="FIVE_MINUTE")
+    finally:
+        await client._client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_a_gap_fill_missing_its_last_closed_bucket_still_fails_on_the_edge() -> None:
+    end = NOW + FIVE * 2
+    # The bucket at NOW + 5 min is missing; only the still-open one follows it.
+    client = _client_returning([_raw(end), _raw(NOW)])
+    store = InMemoryCandleStore()
+    try:
+        with pytest.raises(RuntimeError, match="edge gap"):
+            await HistoricalCandleBackfiller(client, store).run(
+                "BTC-USD", NOW, end, granularity="FIVE_MINUTE"
+            )
+    finally:
+        await client._client.aclose()
+    assert store.read("BTC-USD", "FIVE_MINUTE") == ()
