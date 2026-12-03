@@ -23,6 +23,16 @@ from data.storage import InMemoryCandleStore
 from data.stream import CoinbaseWebSocketIngestor
 from risk.kill_switch import KillSwitch
 
+from tests.stream_support import (
+    HEARTBEAT,
+    SILENCE,
+    SUBSCRIBED,
+    ClockedTransport,
+    ManualClock,
+    heartbeats,
+    peer_close,
+)
+
 T0 = datetime(2026, 9, 27, 12, tzinfo=UTC)
 
 
@@ -456,6 +466,83 @@ async def test_closed_candle_does_not_clear_the_storm_before_the_stream_is_healt
     await instance.on_candle(candle(8))
 
     assert "market_data_reconnect_storm" in instance._active_alerts
+
+
+async def _run_scripted_feed(tmp_path, monkeypatch, first_connection, *, earlier_drops=()):
+    """One scripted connection, then reconnects that acknowledge the subscription first.
+
+    The second connection stays up long enough to pass the 60-second healthy window and then stops
+    the run; the spares stand in for the stale drops the old heartbeat check caused.
+    """
+
+    clock = ManualClock(T0)
+    stop = asyncio.Event()
+    recovered = [(0.5, SUBSCRIBED), *heartbeats(70)]
+    transports = [
+        ClockedTransport(clock, first_connection),
+        ClockedTransport(clock, recovered, stop=stop),
+        ClockedTransport(clock, recovered),
+        ClockedTransport(clock, recovered),
+    ]
+    pending = list(transports)
+
+    async def connect(_url: str) -> ClockedTransport:
+        return pending.pop(0)
+
+    monkeypatch.setattr("data.stream.asyncio.sleep", clock.sleep)
+    monkeypatch.setattr("app.paper_runtime.utc_now", clock)
+    ingestor = CoinbaseWebSocketIngestor(
+        ("BTC-USD",), connect=connect, healthy_connection_seconds=60, clock=clock
+    )
+    instance, _cycle, sink = runtime(tmp_path, quote=None, ingestor=ingestor)
+    for at, reason in earlier_drops:
+        await instance.on_disconnect(at, reason)
+    await ingestor.run(stop, max_connections=len(transports))
+    return instance, sink, pending
+
+
+@pytest.mark.asyncio
+async def test_storm_alert_clears_once_the_connection_after_a_heartbeat_timeout_is_healthy(
+    tmp_path, monkeypatch
+) -> None:
+    # Two earlier drops make the heartbeat timeout the third inside the five-minute window. They
+    # age out of the window before the recovered connection finishes its healthy window.
+    peer = DisconnectReason("closed_by_peer", "close code 1001: going away")
+    earlier = [(T0 - timedelta(seconds=250), peer), (T0 - timedelta(seconds=240), peer)]
+
+    instance, sink, unused = await _run_scripted_feed(
+        tmp_path,
+        monkeypatch,
+        [(1, HEARTBEAT), (30, SILENCE)],
+        earlier_drops=earlier,
+    )
+
+    conditions = [alert.condition for alert in sink.alerts]
+    assert conditions.count("market_data_reconnect_storm") == 1
+    assert (
+        "heartbeat_timeout" in sink.alerts[conditions.index("market_data_reconnect_storm")].message
+    )
+    # Only the timeout remains counted; the recovered connection never dropped.
+    assert list(instance._disconnects) == [T0 + timedelta(seconds=31)]
+    assert len(unused) == 2
+    assert instance._stream_healthy
+    assert "market_data_reconnect_storm" not in instance._active_alerts
+    assert "market_data_disconnected" not in instance._active_alerts
+
+
+@pytest.mark.asyncio
+async def test_a_peer_close_then_a_healthy_reconnect_counts_one_disconnect(
+    tmp_path, monkeypatch
+) -> None:
+    instance, sink, unused = await _run_scripted_feed(
+        tmp_path, monkeypatch, [(1, HEARTBEAT), (5, peer_close())]
+    )
+
+    assert len(instance._disconnects) == 1
+    assert len(unused) == 2
+    assert [alert.condition for alert in sink.alerts] == ["market_data_disconnected"]
+    assert instance._stream_healthy
+    assert "market_data_disconnected" not in instance._active_alerts
 
 
 class AlwaysFailingEvents(FakeSystemEvents):
