@@ -67,6 +67,13 @@ change the live-mode guards or authorize Coinbase order placement.
   its disconnects age out of the window. The reconnect delay also
   returns to its one-second base after that healthy period; repeated failures
   still back off to the 30-second ceiling.
+- After a heartbeat timeout the feed reconnects once: the new connection is
+  judged only on its own heartbeats, so it is not dropped as stale because the
+  connection before it went quiet (issue #200). It reports healthy after its own
+  60-second window, which clears the disconnected alert and, once the window
+  holds fewer than three drops, the storm alert. Before this fix every reconnect
+  after a timeout was dropped within a second until the app was restarted
+  (2026-12-03).
 - Alert delivery failure is recorded as `failed` for that destination. Tokens,
   passwords, topic URLs, and recipient addresses are not placed in alert text or
   logs.
