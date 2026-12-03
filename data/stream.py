@@ -117,6 +117,7 @@ class CoinbaseWebSocketIngestor:
         self.reconnect_max_seconds = reconnect_max_seconds
         self.healthy_connection_seconds = healthy_connection_seconds
         self.clock = clock or (lambda: datetime.now(UTC))
+        # Newest heartbeat on the current connection; None until that connection sends one.
         self.last_heartbeat: datetime | None = None
         # Opening time of the newest bucket known to be closed, per product.
         self.last_candle_at: dict[str, datetime] = {}
@@ -223,6 +224,11 @@ class CoinbaseWebSocketIngestor:
 
     async def _consume(self, transport: WebSocketTransport, stop: asyncio.Event) -> None:
         heartbeat_started = self.clock()
+        # Judge each connection only on its own heartbeats, measured from its start until the
+        # first one arrives. A heartbeat kept from a connection that ended in a heartbeat timeout
+        # is already past the budget, so it would end every new connection on its first message
+        # (often the subscription acknowledgement) before that connection could send one.
+        self.last_heartbeat = None
         healthy = False
         while not stop.is_set():
             try:
