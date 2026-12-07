@@ -675,15 +675,17 @@ halted yet, and no new position opens while the broker cannot be read. **Unavail
 in a row** on the dashboard shows how close the system is to halting.
 
 1. Do nothing if the next run is **clean**. The count returns to zero.
-2. After three unavailable runs in a row (about fifteen minutes at the default
-   interval) trading halts and a critical alert is sent. Check the exchange's
+2. After three unavailable runs in a row trading halts and a critical alert is
+   sent. At the default interval the third run comes about ten minutes after the
+   first, so an outage of ten to fifteen minutes is enough. Check the exchange's
    status page, wait until reconciliation reads the broker again and is clean,
    then follow the re-arm checklist.
 3. A rejected credential or permission (HTTP 401 or 403), or a response the app
    cannot interpret, halts on the first run. Those do not clear on their own.
 
-`RECONCILE_HALT_AFTER_UNAVAILABLE` sets the number of runs. A difference between
-local and broker state is never tolerated this way; it halts at once.
+`RECONCILE_HALT_AFTER_UNAVAILABLE` sets the number of runs. Raising it is a safety
+decision: the system then waits longer before it stops. A difference between local
+and broker state is never tolerated this way; it halts at once.
 
 ### An order is pending or unknown
 
@@ -943,6 +945,7 @@ yourself.
 | `STRATEGY_VERSION` | `unknown` | Version displayed on the operator surface. |
 | `RECONCILE_INTERVAL_SECONDS` | `300` | Broker reconciliation interval; must be greater than 0 and no more than 3600. |
 | `RECONCILE_HALT_AFTER_UNAVAILABLE` | `3` | Scheduled reconciliations in a row that may fail to read the broker for a reason that can clear on its own (timeout, dropped connection, HTTP 5xx or 429) before trading halts; a whole number from 1 to 10. `1` halts on the first one. A rejected credential or an unreadable response always halts at once. |
+| `EQUITY_SAMPLE_INTERVAL_SECONDS` | `3600` | Seconds between stored equity samples; greater than 0 and no more than 3600. |
 | `PAPER_RUNTIME_ENABLED` | `0` (`1` in the VPS override) | Starts the live Coinbase market-data runtime only in `paper` mode and only with a configured broker. |
 | `PAPER_SYMBOLS` | `BTC-USD` | One to ten comma-separated Coinbase `*-USD` products. |
 | `PAPER_STRATEGY_FAST_BARS` / `PAPER_STRATEGY_SLOW_BARS` | `3` / `8` | Moving-average windows; slow must exceed fast. |
@@ -953,6 +956,9 @@ yourself.
 | `PAPER_MIN_NOTIONALS` | empty | Optional per-symbol minimum order value, like `ETH-USD:5`. A symbol not listed uses `PAPER_MIN_NOTIONAL`. If the exchange publishes its own minimum, the larger of the two applies. |
 | `PAPER_ESTIMATED_SLIPPAGE` | `0.005` | Non-negative estimate no greater than the 1% default risk limit. |
 | `PAPER_COOLDOWN_SECONDS` | `300` | Non-negative per-symbol order cooldown. |
+| `PAPER_RECONNECT_STORM_THRESHOLD` / `PAPER_RECONNECT_STORM_WINDOW_SECONDS` | `3` / `300` | How many market-data disconnects within how many seconds count as a reconnect storm. |
+| `PAPER_RECONNECT_STORM_ALERT_INTERVAL_SECONDS` | `900` | Seconds before a continuing storm is alerted again. |
+| `PAPER_RECONNECT_HEALTHY_SECONDS` | `60` | Seconds a market-data connection must last before it counts as healthy. |
 | `WATCH_FEED_ENABLED` | `0` | Whether the store-only feed that collects candles for watchlist coins that are not in `PAPER_SYMBOLS` starts with the service, until an administrator uses the button on the Watchlist page; the saved choice then wins. Public market data only; it never trades. |
 | `WATCH_FEED_RETENTION_DAYS` | `30` | Days of watch-only candles kept, from 30 to 365. Only watched coins outside `PAPER_SYMBOLS` are pruned. |
 | `TRADING_KILL_SWITCH_FILE` | unset | Optional plain-text external flag read on every paper cycle; `paused` and `halted` can tighten state, while `running` cannot re-arm. |
@@ -964,6 +970,12 @@ yourself.
 | `ALERT_SMTP_STARTTLS` | `1` | Require STARTTLS after connecting. |
 | `ALERT_EMAIL_FROM` / `ALERT_EMAIL_TO` | empty | Sender and operator recipient for email alerts. Recipient data stays out of logs and repository files. |
 | `ALERT_TIMEOUT_SECONDS` | `10` | Positive network timeout for each configured alert sink. |
+
+Under Docker Compose the app receives only the variables the Compose files name.
+They name every setting above except `LIVE_CONFIRMATION` and `APP_ENV`, which are
+withheld on purpose. A changed value takes effect when the app container is
+recreated, not on a plain restart. To stop trading right away, use **EMERGENCY
+STOP**.
 
 Startup must fail rather than silently correcting an invalid mode, scope,
 provider, credential, live confirmation, or reconciliation interval.
