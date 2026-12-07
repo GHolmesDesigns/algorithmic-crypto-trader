@@ -20,7 +20,7 @@ import httpx
 import pytest
 from api.alerts import Alert, AlertRouter
 from app.main import create_app
-from app.paper_runtime import HISTORY_RETRY_SECONDS, INTERVAL
+from app.paper_runtime import INTERVAL, STARTUP_RETRY_SECONDS
 from brokers.simulated import SimulatedBroker
 from core.guards import CredentialScope, StartupGuardError, StartupSettings
 from core.models import KillSwitchState, Quote, TradingMode, utc_now
@@ -149,7 +149,7 @@ class Service:
             rate_limiter=TokenBucketRateLimiter(10_000, 10_000),
             circuit_breaker=CircuitBreaker(failure_threshold=10_000),
         )
-        monkeypatch.setattr("app.paper_runtime.HISTORY_RETRY_SECONDS", 0.01)
+        monkeypatch.setattr("app.paper_runtime.STARTUP_RETRY_SECONDS", 0.01)
         monkeypatch.setattr("app.paper_runtime.CoinbaseRESTClient", lambda: rest)
         monkeypatch.setattr(
             "app.paper_runtime.CoinbaseWebSocketIngestor", lambda *_args, **_kwargs: self.feed
@@ -163,6 +163,11 @@ class Service:
         }.items():
             monkeypatch.setenv(name, value)
 
+    async def baseline(self) -> PortfolioState:
+        """What the last reconciliation before this start saw at the broker."""
+
+        return PortfolioState(balances=await self.broker.get_balances())
+
     @asynccontextmanager
     async def running(self) -> AsyncIterator[httpx.AsyncClient]:
         """Start the service through its lifespan; yield a client for the operator API."""
@@ -170,7 +175,7 @@ class Service:
         engine, session_factory = sqlite_database(self.tmp_path)
         MarketCandleRecord.__table__.create(engine, checkfirst=True)
         RecordingPortfolioStore(session_factory).save_snapshot(
-            PortfolioState(balances=await self.broker.get_balances()), source="broker"
+            await self.baseline(), source="broker"
         )
         engine.dispose()
         settings = StartupSettings(TradingMode.PAPER, CredentialScope.NONE, "", self.url, "INFO")
@@ -336,7 +341,7 @@ async def test_a_feed_that_dies_after_the_recovery_still_halts_trading(
 async def test_the_feed_waits_until_every_symbols_history_is_complete(
     tmp_path, monkeypatch
 ) -> None:
-    monkeypatch.setattr("app.paper_runtime.HISTORY_RETRY_SECONDS", 0.01)
+    monkeypatch.setattr("app.paper_runtime.STARTUP_RETRY_SECONDS", 0.01)
     feed = Feed()
     instance, cycle, phone = runtime(tmp_path, quote=None, ingestor=feed)
     instance.config = replace(instance.config, symbols=("BTC-USD", "ETH-USD"))
@@ -383,7 +388,7 @@ async def test_history_that_loads_but_stores_nothing_is_not_enough_to_start(
 
 
 def test_a_retry_comes_after_the_rest_clients_circuit_breaker_lets_requests_through() -> None:
-    assert HISTORY_RETRY_SECONDS > CircuitBreaker().recovery_timeout
+    assert STARTUP_RETRY_SECONDS > CircuitBreaker().recovery_timeout
 
 
 # --- configuration errors still refuse to start --------------------------------------------

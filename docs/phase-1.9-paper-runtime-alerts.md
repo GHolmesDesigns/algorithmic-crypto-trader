@@ -12,8 +12,9 @@ With `TRADING_MODE=paper`, a configured paper broker, and
 1. recover persisted orders and broker-authoritative portfolio state;
 2. start scheduled reconciliation and create its persistence-first
    `ExecutionEngine` and lock;
-3. backfill a bounded five-minute Coinbase history window, or, when it cannot be
-   loaded, serve without the feed and keep retrying (see below);
+3. with `PAPER_ORDER_QUANTITIES` set, read each symbol's order rules from the
+   broker, then backfill a bounded five-minute Coinbase history window; when
+   either is unavailable, serve without the feed and keep retrying (see below);
 4. start the public Coinbase WebSocket for ticker and candle updates; and
 5. for every newly closed live candle, validate the contiguous history, require a
    fresh public quote, and pass `MarketState` to the existing
@@ -62,6 +63,26 @@ change the live-mode guards or authorize Coinbase order placement.
   failure ended startup, so the container restarted in a loop with no dashboard,
   kill-switch API, or reconciliation. A symbol in `PAPER_SYMBOLS` that Coinbase
   does not list looks the same and never clears: correct the setting and restart.
+- Exchange order rules that cannot be read at startup for a reason that may clear
+  on its own (a timeout, a connection error, an open circuit, or HTTP 5xx, 408 or
+  429): the same as missing history above, with a critical
+  `exchange_rules_unavailable` alert and then an `info` `exchange_rules_loaded`
+  one, or the history's alerts if the history is missing next. This applies only
+  with `PAPER_ORDER_QUANTITIES` set; otherwise the rules are never read. Every
+  symbol's own rules must be read before the feed starts, and until then the risk
+  gate has no limits to approve any order with. The owner chose waiting over
+  refusing to start on 2026-12-07 (issue #206). Two limits:
+  - A full broker outage during a start also fails startup recovery, which halts
+    the kill switch as before, so trading then waits for a re-arm.
+  - While only the rules are unreadable, the retries can hold open the circuit
+    breaker that reconciliation shares. A long outage of that kind can make
+    reconciliation unavailable and halt trading.
+- Exchange order rules that must be refused still refuse to start: the broker
+  publishes none (which includes a coin that is not open for trading), a quantity
+  does not fit, the request is rejected (HTTP 4xx), or the answer is unusable.
+  When a retry finds one after an outage, the app is already up: it stays up
+  without trading, stops retrying, and routes a critical `paper_runtime_refused`
+  alert. The next start refuses as usual.
 - Unexpected market-data task exit: the persistent kill switch trips to
   `HALTED`, the heartbeat becomes unhealthy, and a critical alert is routed.
   The task does not restart itself: re-arming the kill switch alone does not
