@@ -12,7 +12,8 @@ With `TRADING_MODE=paper`, a configured paper broker, and
 1. recover persisted orders and broker-authoritative portfolio state;
 2. start scheduled reconciliation and create its persistence-first
    `ExecutionEngine` and lock;
-3. backfill a bounded five-minute Coinbase history window;
+3. backfill a bounded five-minute Coinbase history window, or, when it cannot be
+   loaded, serve without the feed and keep retrying (see below);
 4. start the public Coinbase WebSocket for ticker and candle updates; and
 5. for every newly closed live candle, validate the contiguous history, require a
    fresh public quote, and pass `MarketState` to the existing
@@ -44,6 +45,23 @@ change the live-mode guards or authorize Coinbase order placement.
   persistence failure: that candle does not reach `TradingCycle`; the runtime is
   degraded and alerts once per active condition.
 - Invalid runtime or alert configuration: startup fails before HTTP service.
+- Market history that cannot be loaded at startup (a missing five-minute candle,
+  an empty page, a REST error or timeout, or a failure to save the candles): the
+  app still starts, so the operator surface, the kill switch, and scheduled
+  reconciliation work. The feed is not started, and only the feed drives
+  `TradingCycle`, so no order can be placed. The runtime is `failed`, the
+  heartbeat is unhealthy, and one critical `market_history_unavailable` alert is
+  routed. The load is retried every 60 seconds over the newest window, and the
+  feed starts only when every symbol's whole window is contiguous; an `info`
+  `market_history_loaded` alert then says so and names the kill-switch state.
+  A missing candle leaves the default 50-bar window after about 4 hours 10
+  minutes, if Coinbase does not fill it in first. The kill switch is not tripped
+  and never re-armed: if it was running, trading resumes by itself, and if it was
+  paused or halted, it stays that way until the operator re-arms it. The owner
+  chose waiting over halting on 2026-12-07 (issue #204). Before that fix the
+  failure ended startup, so the container restarted in a loop with no dashboard,
+  kill-switch API, or reconciliation. A symbol in `PAPER_SYMBOLS` that Coinbase
+  does not list looks the same and never clears: correct the setting and restart.
 - Unexpected market-data task exit: the persistent kill switch trips to
   `HALTED`, the heartbeat becomes unhealthy, and a critical alert is routed.
   The task does not restart itself: re-arming the kill switch alone does not

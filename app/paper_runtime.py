@@ -37,6 +37,8 @@ from app.trading import BrokerRiskInputs, CycleOutcome, CycleStatus, TradingCycl
 logger = logging.getLogger(__name__)
 
 INTERVAL = timedelta(seconds=GRANULARITY_SECONDS[WEBSOCKET_CANDLE_INTERVAL])
+# How long to wait between attempts to load the startup history after one failed.
+HISTORY_RETRY_SECONDS = 60.0
 _SYMBOL = re.compile(r"^[A-Z0-9]+-USD$")
 
 
@@ -53,6 +55,14 @@ def parse_paper_symbols(environ: Mapping[str, str]) -> tuple[str, ...]:
     if not symbols or len(symbols) > 10 or any(not _SYMBOL.fullmatch(item) for item in symbols):
         raise StartupGuardError("PAPER_SYMBOLS must contain 1-10 comma-separated *-USD symbols")
     return symbols
+
+
+class MarketHistoryUnavailable(RuntimeError):
+    """A symbol's closed-candle history is incomplete or could not be loaded."""
+
+    def __init__(self, symbol: str) -> None:
+        super().__init__(f"market history for {symbol} could not be loaded")
+        self.symbol = symbol
 
 
 class CycleRunner(Protocol):
@@ -206,25 +216,101 @@ class PaperRuntime:
         self.cycle.on_halt = self.on_halt
 
     async def start(self) -> None:
+        """Load the history and start the feed, or keep retrying the load in the background.
+
+        Missing history must not take the service down: the operator surface, the kill switch,
+        and reconciliation matter most during an outage. Only the live feed drives
+        ``TradingCycle``, so until it starts no order can be placed (#204).
+        """
+
+        try:
+            await self._load_history()
+        except MarketHistoryUnavailable as exc:
+            self._record_missing_history(exc)
+            self.task = asyncio.create_task(self._run_once_loaded(exc), name="paper-market-data")
+            return
+        self._record_feed_starting()
+        self.task = asyncio.create_task(self._run(), name="paper-market-data")
+
+    async def _load_history(self) -> None:
+        """Load the newest contiguous window for every symbol, or none of them counts."""
+
         end = _bucket_start(utc_now())
         start = end - INTERVAL * self.config.history_bars
         for symbol in self.config.symbols:
-            await self.backfiller.run(
-                symbol,
-                start,
-                end,
-                granularity=WEBSOCKET_CANDLE_INTERVAL,
-                refresh_existing=True,
-            )
-            latest = self.store.latest_opened_at(symbol, WEBSOCKET_CANDLE_INTERVAL)
-            if latest is None:
-                raise StartupGuardError(f"no closed market history is available for {symbol}")
+            try:
+                await self.backfiller.run(
+                    symbol,
+                    start,
+                    end,
+                    granularity=WEBSOCKET_CANDLE_INTERVAL,
+                    refresh_existing=True,
+                )
+                latest = self.store.latest_opened_at(symbol, WEBSOCKET_CANDLE_INTERVAL)
+                if latest is None:
+                    raise RuntimeError("no closed market history is stored")
+            except Exception as exc:
+                raise MarketHistoryUnavailable(symbol) from exc
             self.ingestor.last_candle_at[symbol] = latest
+
+    async def _run_once_loaded(self, failure: MarketHistoryUnavailable) -> None:
+        """Retry the load until every symbol's history is contiguous, then run the feed.
+
+        The kill switch is neither tripped nor re-armed here: one that was already paused or
+        halted still blocks every order once the feed runs.
+        """
+
+        missing: MarketHistoryUnavailable | None = failure
+        while missing is not None:
+            # Sent once; repeated only when the alert path itself failed.
+            await self._alert_once(
+                "market_history_unavailable",
+                f"Price history for {missing.symbol} is incomplete or could not be loaded at "
+                "startup, so nothing is being traded. The app is up and keeps retrying",
+            )
+            await asyncio.sleep(HISTORY_RETRY_SECONDS)
+            try:
+                await self._load_history()
+            except MarketHistoryUnavailable as exc:
+                self._record_missing_history(exc)
+                missing = exc
+            else:
+                missing = None
+        self._clear_alert("market_history_unavailable")
+        self._record_feed_starting()
+        logger.info("market history loaded after retrying; starting the live feed")
+        # Delivering the notice can be slow, so it must not hold up the feed.
+        await asyncio.gather(self._run(), self._announce_history_loaded())
+
+    async def _announce_history_loaded(self) -> None:
+        await self._alert_once(
+            "market_history_loaded",
+            "Price history is complete again and the live feed has started. "
+            f"The kill switch is {self.operator.kill_switch.state.value}",
+            severity="info",
+        )
+
+    def _record_missing_history(self, failure: MarketHistoryUnavailable) -> None:
+        logger.warning(
+            "market history for %s could not be loaded; retrying in %gs",
+            failure.symbol,
+            HISTORY_RETRY_SECONDS,
+            exc_info=failure,
+        )
+        self.operator.heartbeat(
+            "primary", status="unhealthy", detail="waiting for complete market history"
+        )
+        self.operator.set_runtime(
+            "failed",
+            f"market history for {failure.symbol} is incomplete or unavailable; "
+            "not trading, retrying",
+        )
+
+    def _record_feed_starting(self) -> None:
         self.operator.set_runtime("running", "waiting for the next closed live candle")
         self.operator.heartbeat(
             "primary", status="starting", detail="live feed connected task started"
         )
-        self.task = asyncio.create_task(self._run(), name="paper-market-data")
 
     async def _run(self) -> None:
         try:
