@@ -152,14 +152,15 @@ class GeminiBroker(BrokerInterface):
         ``tick_size`` is the quantity step, ``quote_increment`` the price step, and
         ``min_order_size`` the smallest quantity. Gemini publishes no minimum order value
         (checked 2026-10-22), so ``min_notional`` stays unset. A symbol that is not open
-        has no usable rules.
+        has no usable rules. An answer about another symbol, or of another shape, is not an
+        outage, so it is a plain ``ProviderError`` that is never taken for a transient one.
         """
 
         raw = await self._public("GET", f"/v1/symbols/details/{_gemini_symbol(symbol)}")
         if not isinstance(raw, Mapping):
-            raise ProviderHTTPError(502, "Gemini symbol details were not an object", payload=raw)
+            raise ProviderError("Gemini symbol details were not an object")
         if str(raw.get("symbol") or "").lower() != _gemini_symbol(symbol):
-            raise ProviderHTTPError(502, "Gemini symbol details named another symbol", payload=raw)
+            raise ProviderError("Gemini symbol details named another symbol")
         if str(raw.get("status") or "").lower() != "open":
             return None
         return SymbolRules(
