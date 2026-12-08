@@ -167,6 +167,8 @@ The count is held in memory, so a restart starts it at zero; startup recovery st
 
 On 2026-12-05 the limit was reached for the first time. The Gemini Sandbox answered HTTP 503 to the scheduled balance reads at 20:53, 20:58 and 21:03 UTC, trading halted on the third, and the venue read normally again by 21:05. No order was pending and the balances matched the recorded fills exactly. Until #202 the Compose files did not pass `RECONCILE_HALT_AFTER_UNAVAILABLE` to the app, so the limit could not be changed on a Compose deployment; it was always 3.
 
+The failed run sets the alert's severity, not the kill switch. Until #208 the alert looked only at the switch, so one HTTP 503 at 2026-12-07 17:48 UTC, two days into that halt, was sent as critical with "trading halted", although it was run 1 of 3 and halted nothing. A run that calls for a halt is critical; any other is a warning. If trading was halted before the run began, either one says "trading was already halted". The count of runs in a row still goes on while trading is halted.
+
 ## Validation boundary
 
 The automated suite uses only `SimulatedBroker`, deterministic fixtures, and temporary local state. No provider credentials, exchange writes, or live trading are used. The delayed-fill fix has adapter-level fixture coverage, but its real Sandbox timing remains owner-run verification when a natural lag event occurs. Other adapter and end-to-end evidence remains in Phase 1.6 and the Phase 1 gate.

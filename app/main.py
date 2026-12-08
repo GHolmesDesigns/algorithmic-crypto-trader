@@ -63,9 +63,9 @@ from portfolio.day_pnl import DayPnlReader
 from portfolio.equity import EquitySampler, SqlAlchemyEquityStore
 from portfolio.fill_cost import FillCostReader
 from portfolio.reconciliation import Discrepancy, PortfolioState, Reconciler
-from portfolio.scheduler import ScheduledReconciler
+from portfolio.scheduler import ScheduledReconciler, UnavailableRun
 from portfolio.store import SqlAlchemyPortfolioStore
-from risk.kill_switch import KillSwitch, KillSwitchState
+from risk.kill_switch import KillSwitch
 from risk.kill_switch_journal import SqlAlchemyKillSwitchJournal
 
 from app.heartbeat import HeartbeatScheduler
@@ -417,17 +417,22 @@ def start_scheduled_reconciliation(
             )
         )
 
-    async def on_unavailable(detail: str) -> None:
-        # The scheduler has already halted trading when it was going to, so the kill switch says
-        # which of the two cases this is.
-        if application.state.kill_switch.state is KillSwitchState.HALTED:
-            severity = "critical"
-            message = "broker state could not be reconciled; trading halted"
+    async def on_unavailable(run: UnavailableRun) -> None:
+        # The run decides the severity, not the kill switch: trading may have been halted for
+        # another reason long before this run failed.
+        if run.already_halted:
+            effect = "trading was already halted"
+        elif run.halts:
+            effect = "trading halted"
         else:
-            severity = "warning"
-            message = f"broker state could not be reconciled ({detail}); new entries are blocked"
+            effect = "new entries are blocked"
+        cause = "" if run.halts else f" ({run.detail})"
         await operator_state.emit_alert(
-            Alert(condition="reconciliation_unavailable", severity=severity, message=message)
+            Alert(
+                condition="reconciliation_unavailable",
+                severity="critical" if run.halts else "warning",
+                message=f"broker state could not be reconciled{cause}; {effect}",
+            )
         )
 
     equity_store = SqlAlchemyEquityStore(session_factory)
