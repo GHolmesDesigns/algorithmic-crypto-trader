@@ -28,7 +28,7 @@ from execution.audit import SqlAlchemyAuditStore, unlinked_orders
 from execution.engine import ExecutionEngine
 from execution.persistence import SqlAlchemyOrderStore
 from portfolio.reconciliation import PortfolioState, Reconciler
-from portfolio.scheduler import ScheduledReconciler
+from portfolio.scheduler import ScheduledReconciler, UnavailableRun
 from risk.kill_switch import KillSwitch
 from strategy.reference import MovingAverageCrossStrategy
 
@@ -90,9 +90,13 @@ class TradingHarness:
                 )
             )
 
-        async def unavailable(detail: str) -> None:
+        async def unavailable(run: UnavailableRun) -> None:
             await self.operator.emit_alert(
-                Alert(condition="reconciliation_unavailable", severity="critical", message=detail)
+                Alert(
+                    condition="reconciliation_unavailable",
+                    severity="critical",
+                    message=run.detail,
+                )
             )
 
         self.scheduler = ScheduledReconciler(

@@ -5,7 +5,12 @@ from decimal import Decimal
 from uuid import uuid4
 
 import pytest
-from app.main import DEFAULT_RECONCILE_HALT_AFTER, _reconcile_halt_after, create_app
+from app.main import (
+    DEFAULT_RECONCILE_HALT_AFTER,
+    _reconcile_halt_after,
+    create_app,
+    start_scheduled_reconciliation,
+)
 from brokers.http import (
     ProviderError,
     ProviderHTTPError,
@@ -26,7 +31,7 @@ from core.models import (
 )
 from core.resilience import CircuitOpen
 from portfolio.reconciliation import PortfolioState, Reconciler, ReconciliationUnavailable
-from portfolio.scheduler import ScheduledReconciler
+from portfolio.scheduler import ScheduledReconciler, UnavailableRun
 from risk.kill_switch import KillSwitch
 
 from tests.gate_support import RecordingPortfolioStore, sqlite_database
@@ -98,8 +103,8 @@ async def scheduler_for(
     details: list[str],
     **options,
 ) -> ScheduledReconciler:
-    async def unavailable(detail: str) -> None:
-        details.append(detail)
+    async def unavailable(run: UnavailableRun) -> None:
+        details.append(run.detail)
 
     return ScheduledReconciler(
         Reconciler(broker, switch),
@@ -336,19 +341,15 @@ def test_a_threshold_below_one_is_refused() -> None:
         )
 
 
-@pytest.mark.asyncio
-async def test_the_service_warns_while_tolerating_and_goes_critical_when_it_halts(
-    tmp_path, monkeypatch
-) -> None:
-    from app.main import start_scheduled_reconciliation
+async def outage_service(tmp_path, monkeypatch, broker: FlakyBroker, *, interval: str):
+    """The real service wiring, halting after three runs; returns the app and its stop."""
 
     monkeypatch.setenv("KILL_SWITCH_FILE", str(tmp_path / "kill-switch.json"))
     monkeypatch.setenv("APP_ENV", "test")
-    monkeypatch.setenv("RECONCILE_INTERVAL_SECONDS", "0.02")
+    monkeypatch.setenv("RECONCILE_INTERVAL_SECONDS", interval)
     monkeypatch.setenv("RECONCILE_HALT_AFTER_UNAVAILABLE", "3")
     monkeypatch.setenv("OPERATOR_TOKEN", "outage-operator")
     engine, session_factory = sqlite_database(tmp_path)
-    broker = FlakyBroker()
     RecordingPortfolioStore(session_factory).save_snapshot(
         PortfolioState(
             balances=await broker.get_balances(), positions=await broker.get_positions()
@@ -366,6 +367,20 @@ async def test_the_service_warns_while_tolerating_and_goes_critical_when_it_halt
     application = create_app(settings, broker=broker)
     stop = start_scheduled_reconciliation(application)
     assert stop is not None
+    return application, stop
+
+
+def unavailable_alerts(application) -> list[dict]:
+    alerts = application.state.operator_state.to_dict()["alerts"]
+    return [item for item in alerts if item["condition"] == "reconciliation_unavailable"]
+
+
+@pytest.mark.asyncio
+async def test_the_service_warns_while_tolerating_and_goes_critical_when_it_halts(
+    tmp_path, monkeypatch
+) -> None:
+    broker = FlakyBroker()
+    application, stop = await outage_service(tmp_path, monkeypatch, broker, interval="0.02")
     state = application.state.operator_state
     try:
         broker.down = maintenance()
@@ -377,12 +392,62 @@ async def test_the_service_warns_while_tolerating_and_goes_critical_when_it_halt
         await stop()
 
     assert application.state.kill_switch.state is KillSwitchState.HALTED
-    alerts = [
-        item
-        for item in state.to_dict()["alerts"]
-        if item["condition"] == "reconciliation_unavailable"
-    ]
+    alerts = unavailable_alerts(application)
     assert [item["severity"] for item in alerts[-3:]] == ["warning", "warning", "critical"]
     assert "run 1 of 3" in alerts[-3]["message"]
     assert alerts[-1]["message"] == "broker state could not be reconciled; trading halted"
     assert state.scheduled_reconciliation.status.consecutive_unavailable_runs >= 3
+
+
+NOT_RECONCILED = "broker state could not be reconciled"
+UNREAD = "broker state could not be read"
+HALTED_NOW = ("critical", f"{NOT_RECONCILED}; trading halted")
+STILL_HALTED = ("critical", f"{NOT_RECONCILED}; trading was already halted")
+BLIP_WHILE_HALTED = ("warning", f"{NOT_RECONCILED} ({UNREAD}); trading was already halted")
+
+
+def blip(run: int) -> tuple[str, str]:
+    detail = f"{UNREAD}; run {run} of 3 before trading halts"
+    return ("warning", f"{NOT_RECONCILED} ({detail}); new entries are blocked")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("before", "errors", "expected"),
+    [
+        # The 2026-12-07 alert: halted for two days, then one 503 (#208).
+        (KillSwitchState.HALTED, [503], [BLIP_WHILE_HALTED]),
+        (KillSwitchState.HALTED, [401], [STILL_HALTED]),
+        (
+            KillSwitchState.HALTED,
+            [503, 503, 503],
+            [BLIP_WHILE_HALTED, BLIP_WHILE_HALTED, STILL_HALTED],
+        ),
+        (KillSwitchState.RUNNING, [401], [HALTED_NOW]),
+        (KillSwitchState.RUNNING, [503] * 4, [blip(1), blip(2), HALTED_NOW, STILL_HALTED]),
+        (KillSwitchState.PAUSED, [503], [blip(1)]),
+        (KillSwitchState.PAUSED, [401], [HALTED_NOW]),
+    ],
+)
+async def test_the_alert_tells_a_new_halt_from_one_already_in_place(
+    tmp_path, monkeypatch, before: KillSwitchState, errors: list[int], expected: list
+) -> None:
+    broker = FlakyBroker()
+    application, stop = await outage_service(tmp_path, monkeypatch, broker, interval="3600")
+    switch = application.state.kill_switch
+    try:
+        switch.tighten(before, reason="set before the outage")
+        assert switch.state is before
+        transitions = len(switch.audit_events)
+        broker.balance_errors = [maintenance(status) for status in errors]
+        for _ in errors:
+            await application.state.operator_state.scheduled_reconciliation.run_once()
+    finally:
+        await stop()
+
+    assert [(item["severity"], item["message"]) for item in unavailable_alerts(application)] == (
+        expected
+    )
+    halts = before is not KillSwitchState.HALTED and HALTED_NOW in expected
+    assert len(switch.audit_events) == transitions + halts
+    assert switch.state is (KillSwitchState.HALTED if halts else before)
