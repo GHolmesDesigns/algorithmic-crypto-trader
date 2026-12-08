@@ -16,6 +16,7 @@ from brokers.http import (
     ProviderHTTPError,
     ProviderTimeoutError,
     ProviderTransportError,
+    UnusableResponseError,
     is_transient_provider_failure,
 )
 from brokers.simulated import BrokerUnavailableError, RateLimitError, SimulatedBroker
@@ -144,6 +145,7 @@ def test_an_outage_is_transient(error: Exception) -> None:
         ProviderHTTPError(403, "forbidden"),
         ProviderHTTPError(404, "not found"),
         ProviderError("unexpected response shape"),
+        UnusableResponseError("balances were not a list"),
         ValueError("balance was not a number"),
         KeyError("amount"),
         RuntimeError("something else"),

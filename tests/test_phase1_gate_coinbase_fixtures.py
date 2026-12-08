@@ -23,7 +23,12 @@ from brokers.coinbase import (
     CoinbaseBroker,
     _order_status,
 )
-from brokers.http import AmbiguousSubmissionError, ProviderHTTPError, ProviderOrderRejectedError
+from brokers.http import (
+    AmbiguousSubmissionError,
+    ProviderHTTPError,
+    ProviderOrderRejectedError,
+    UnusableResponseError,
+)
 from core.models import OrderRequest, OrderSide, OrderStatus, OrderType, RiskApproval
 from core.resilience import TokenBucketRateLimiter
 from cryptography.hazmat.primitives import serialization
@@ -202,7 +207,7 @@ async def test_pagination_fails_closed_when_it_never_ends_or_does_not_advance() 
         )
 
     broker = broker_for(endless)
-    with pytest.raises(ProviderHTTPError, match="pagination exceeded"):
+    with pytest.raises(UnusableResponseError, match="pagination exceeded"):
         await broker.get_balances()
     assert len(requests) == MAX_ACCOUNT_PAGES
     await broker.close()
@@ -211,7 +216,7 @@ async def test_pagination_fails_closed_when_it_never_ends_or_does_not_advance() 
         return httpx.Response(200, json=accounts_page(["USD"], cursor="same", has_next=True))
 
     broker = broker_for(stuck)
-    with pytest.raises(ProviderHTTPError, match="did not advance"):
+    with pytest.raises(UnusableResponseError, match="did not advance"):
         await broker.get_balances()
     await broker.close()
 

@@ -10,7 +10,7 @@ import httpx
 import pytest
 from brokers.coinbase import CoinbaseBroker
 from brokers.gemini import GeminiBroker
-from brokers.http import AmbiguousSubmissionError, ProviderHTTPError
+from brokers.http import AmbiguousSubmissionError, UnusableResponseError
 from core.models import Order, OrderRequest, OrderSide, OrderStatus, OrderType, RiskApproval
 from core.resilience import TokenBucketRateLimiter
 from execution.engine import ExecutionEngine, InMemoryOrderStore
@@ -230,14 +230,12 @@ async def test_a_gemini_balance_row_without_its_total_is_refused() -> None:
     del row["amount"]
     broker = gemini_with_balances([row])
     try:
-        with pytest.raises(ProviderHTTPError) as error:
+        with pytest.raises(UnusableResponseError):
             await broker.get_balances()
-        with pytest.raises(ProviderHTTPError):
+        with pytest.raises(UnusableResponseError):
             await broker.get_positions()
     finally:
         await broker.close()
-
-    assert error.value.status_code == 502
 
 
 @pytest.mark.asyncio
@@ -494,12 +492,11 @@ async def test_without_a_saved_order_the_search_is_unbounded_but_cannot_end_open
     venue = SearchVenue(forever=True)
     broker = search_broker(venue)
     try:
-        with pytest.raises(ProviderHTTPError) as error:
+        with pytest.raises(UnusableResponseError):
             await broker.get_order(str(order_request.client_order_id))
     finally:
         await broker.close()
 
-    assert error.value.status_code == 502
     assert len(venue.searches) == 10
     assert all("start_date" not in item and "product_ids" not in item for item in venue.searches)
 
@@ -511,7 +508,7 @@ async def test_a_search_the_page_budget_cut_short_raises_even_with_a_time_bound(
     broker = search_broker(venue)
     broker.use_saved_orders(saved(order_request))
     try:
-        with pytest.raises(ProviderHTTPError, match="did not reach the end"):
+        with pytest.raises(UnusableResponseError, match="did not reach the end"):
             await broker.get_order(str(order_request.client_order_id))
     finally:
         await broker.close()
@@ -526,7 +523,7 @@ async def test_more_pages_reported_without_a_cursor_is_not_an_empty_result() -> 
     broker = search_broker(venue)
     broker.use_saved_orders(saved(order_request))
     try:
-        with pytest.raises(ProviderHTTPError, match="no cursor"):
+        with pytest.raises(UnusableResponseError, match="no cursor"):
             await broker.get_order(str(order_request.client_order_id))
     finally:
         await broker.close()
@@ -577,7 +574,7 @@ async def test_the_engine_submits_nothing_when_the_search_cannot_rule_the_order_
     store = InMemoryOrderStore()
     engine = ExecutionEngine(broker, store)
     try:
-        with pytest.raises(ProviderHTTPError):
+        with pytest.raises(UnusableResponseError):
             await engine.submit(order_request, approval(order_request))
     finally:
         await broker.close()
