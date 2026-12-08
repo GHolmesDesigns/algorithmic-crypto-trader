@@ -12,11 +12,16 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Protocol
+from typing import ClassVar, Protocol
 
 from api.alerts import Alert
 from api.operator import OperatorState
 from api.system_events import DISCONNECT_EVENT, GAP_FILL_EVENT, SystemEventJournal
+from brokers.http import (
+    describe_provider_failure,
+    is_transient_provider_failure,
+    provider_failure_fields,
+)
 from brokers.interface import BrokerInterface
 from core.disconnect import DisconnectReason
 from core.guards import StartupGuardError
@@ -37,8 +42,8 @@ from app.trading import BrokerRiskInputs, CycleOutcome, CycleStatus, TradingCycl
 logger = logging.getLogger(__name__)
 
 INTERVAL = timedelta(seconds=GRANULARITY_SECONDS[WEBSOCKET_CANDLE_INTERVAL])
-# How long to wait between attempts to load the startup history after one failed.
-HISTORY_RETRY_SECONDS = 60.0
+# How long to wait between attempts to load what trading needs after one failed at startup.
+STARTUP_RETRY_SECONDS = 60.0
 _SYMBOL = re.compile(r"^[A-Z0-9]+-USD$")
 
 
@@ -57,12 +62,52 @@ def parse_paper_symbols(environ: Mapping[str, str]) -> tuple[str, ...]:
     return symbols
 
 
-class MarketHistoryUnavailable(RuntimeError):
+class StartupInputUnavailable(RuntimeError):
+    """Something trading needs could not be loaded at startup, and a retry may succeed.
+
+    The app then runs without trading and keeps retrying. What a retry cannot clear is a
+    ``StartupGuardError`` instead. ``condition`` names the critical alert sent while it lasts,
+    and ``loaded_condition`` the notice sent once the live feed has started.
+    """
+
+    waiting_for: ClassVar[str]
+    condition: ClassVar[str]
+    loaded_condition: ClassVar[str]
+    loaded_message: ClassVar[str]
+
+    def __init__(self, problem: str, *, alert: str) -> None:
+        super().__init__(problem)
+        self.alert = alert
+
+
+class MarketHistoryUnavailable(StartupInputUnavailable):
     """A symbol's closed-candle history is incomplete or could not be loaded."""
 
+    waiting_for = "complete market history"
+    condition = "market_history_unavailable"
+    loaded_condition = "market_history_loaded"
+    loaded_message = "Price history is complete again"
+
     def __init__(self, symbol: str) -> None:
-        super().__init__(f"market history for {symbol} could not be loaded")
-        self.symbol = symbol
+        super().__init__(
+            f"market history for {symbol} is incomplete or unavailable",
+            alert=f"Price history for {symbol} is incomplete or could not be loaded at startup",
+        )
+
+
+class ExchangeRulesUnavailable(StartupInputUnavailable):
+    """A symbol's exchange rules could not be read, for a reason that may clear on its own."""
+
+    waiting_for = "the exchange's order rules"
+    condition = "exchange_rules_unavailable"
+    loaded_condition = "exchange_rules_loaded"
+    loaded_message = "The exchange's order rules have been read"
+
+    def __init__(self, symbol: str) -> None:
+        super().__init__(
+            f"exchange rules for {symbol} are temporarily unavailable",
+            alert=f"The exchange's order rules for {symbol} could not be read at startup",
+        )
 
 
 class CycleRunner(Protocol):
@@ -193,6 +238,7 @@ class PaperRuntime:
         ingestor: StreamRunner,
         engine: DisposableEngine,
         system_events: SystemEventJournal | None = None,
+        load_rules: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         self.config = config
         self.operator = operator
@@ -203,6 +249,7 @@ class PaperRuntime:
         self.ingestor = ingestor
         self.engine = engine
         self.system_events = system_events
+        self.load_rules = load_rules
         self.stop_event = asyncio.Event()
         self.task: asyncio.Task[None] | None = None
         self._active_alerts: set[str] = set()
@@ -216,21 +263,27 @@ class PaperRuntime:
         self.cycle.on_halt = self.on_halt
 
     async def start(self) -> None:
-        """Load the history and start the feed, or keep retrying the load in the background.
+        """Load what trading needs and start the feed, or keep retrying in the background.
 
-        Missing history must not take the service down: the operator surface, the kill switch,
-        and reconciliation matter most during an outage. Only the live feed drives
-        ``TradingCycle``, so until it starts no order can be placed (#204).
+        An outage at Coinbase or the broker must not take the service down: the operator
+        surface, the kill switch, and reconciliation matter most then. Only the live feed drives
+        ``TradingCycle``, so until it starts no order can be placed (#204, #206). A
+        ``StartupGuardError`` still refuses the start.
         """
 
         try:
-            await self._load_history()
-        except MarketHistoryUnavailable as exc:
-            self._record_missing_history(exc)
+            await self._load()
+        except StartupInputUnavailable as exc:
+            self._record_unavailable(exc)
             self.task = asyncio.create_task(self._run_once_loaded(exc), name="paper-market-data")
             return
         self._record_feed_starting()
         self.task = asyncio.create_task(self._run(), name="paper-market-data")
+
+    async def _load(self) -> None:
+        if self.load_rules is not None:
+            await self.load_rules()
+        await self._load_history()
 
     async def _load_history(self) -> None:
         """Load the newest contiguous window for every symbol, or none of them counts."""
@@ -253,57 +306,62 @@ class PaperRuntime:
                 raise MarketHistoryUnavailable(symbol) from exc
             self.ingestor.last_candle_at[symbol] = latest
 
-    async def _run_once_loaded(self, failure: MarketHistoryUnavailable) -> None:
-        """Retry the load until every symbol's history is contiguous, then run the feed.
+    async def _run_once_loaded(self, failure: StartupInputUnavailable) -> None:
+        """Retry until every symbol's rules and history are loaded, then run the feed.
 
         The kill switch is neither tripped nor re-armed here: one that was already paused or
         halted still blocks every order once the feed runs.
         """
 
-        missing: MarketHistoryUnavailable | None = failure
-        while missing is not None:
+        while True:
             # Sent once; repeated only when the alert path itself failed.
             await self._alert_once(
-                "market_history_unavailable",
-                f"Price history for {missing.symbol} is incomplete or could not be loaded at "
-                "startup, so nothing is being traded. The app is up and keeps retrying",
+                failure.condition,
+                f"{failure.alert}, so nothing is being traded. The app is up and keeps retrying",
             )
-            await asyncio.sleep(HISTORY_RETRY_SECONDS)
+            await asyncio.sleep(STARTUP_RETRY_SECONDS)
             try:
-                await self._load_history()
-            except MarketHistoryUnavailable as exc:
-                self._record_missing_history(exc)
-                missing = exc
+                await self._load()
+            except StartupInputUnavailable as exc:
+                self._record_unavailable(exc)
+                failure = exc
+            except StartupGuardError as exc:
+                await self._refuse(exc)
+                return
             else:
-                missing = None
-        self._clear_alert("market_history_unavailable")
+                break
+        self._clear_alert(failure.condition)
         self._record_feed_starting()
-        logger.info("market history loaded after retrying; starting the live feed")
+        logger.info("%s loaded after retrying; starting the live feed", failure.waiting_for)
         # Delivering the notice can be slow, so it must not hold up the feed.
-        await asyncio.gather(self._run(), self._announce_history_loaded())
+        await asyncio.gather(self._run(), self._announce_loaded(failure))
 
-    async def _announce_history_loaded(self) -> None:
+    async def _announce_loaded(self, failure: StartupInputUnavailable) -> None:
         await self._alert_once(
-            "market_history_loaded",
-            "Price history is complete again and the live feed has started. "
+            failure.loaded_condition,
+            f"{failure.loaded_message} and the live feed has started. "
             f"The kill switch is {self.operator.kill_switch.state.value}",
             severity="info",
         )
 
-    def _record_missing_history(self, failure: MarketHistoryUnavailable) -> None:
-        logger.warning(
-            "market history for %s could not be loaded; retrying in %gs",
-            failure.symbol,
-            HISTORY_RETRY_SECONDS,
-            exc_info=failure,
-        )
+    def _record_unavailable(self, failure: StartupInputUnavailable) -> None:
+        logger.warning("%s; retrying in %gs", failure, STARTUP_RETRY_SECONDS, exc_info=failure)
         self.operator.heartbeat(
-            "primary", status="unhealthy", detail="waiting for complete market history"
+            "primary", status="unhealthy", detail=f"waiting for {failure.waiting_for}"
         )
-        self.operator.set_runtime(
-            "failed",
-            f"market history for {failure.symbol} is incomplete or unavailable; "
-            "not trading, retrying",
+        self.operator.set_runtime("failed", f"{failure}; not trading, retrying")
+
+    async def _refuse(self, refusal: StartupGuardError) -> None:
+        """Stay up without trading when a retry finds what would have refused the start."""
+
+        reason = str(refusal).removesuffix("; refusing to start")
+        logger.error("trading refused after retrying: %s", reason)
+        self.operator.heartbeat("primary", status="unhealthy", detail="trading refused")
+        self.operator.set_runtime("failed", f"{reason}; not trading, not retrying")
+        await self._alert_once(
+            "paper_runtime_refused",
+            f"Trading cannot start: {reason}. The app is up but not trading and has stopped "
+            "retrying. Correct this, then restart the app",
         )
 
     def _record_feed_starting(self) -> None:
@@ -560,10 +618,15 @@ async def start_paper_runtime(
         operator.set_runtime("disabled", "PAPER_RUNTIME_ENABLED is false")
         return None
     config = PaperRuntimeConfig.from_env(values)
-    capabilities = operator.broker.capabilities
-    # Every symbol's limits are settled before anything is opened, so a symbol without
-    # complete rules refuses the start and is never traded with another symbol's numbers.
-    constraints = await resolve_constraints(config, operator.broker)
+    broker = operator.broker
+    # Empty until every symbol's own limits are known, and the risk gate refuses a symbol
+    # without limits, so none is ever traded unchecked or with another symbol's numbers.
+    constraints: dict[str, ExchangeConstraints] = {}
+
+    async def load_rules() -> None:
+        if not constraints:
+            constraints.update(await resolve_constraints(config, broker))
+
     engine = create_database_engine(settings.database_url, settings.trading_mode)
     session_factory = create_session_factory(engine)
     store = SqlAlchemyCandleStore(session_factory)
@@ -576,13 +639,13 @@ async def start_paper_runtime(
     operator.set_local_data(strategy_version=strategy.strategy_version)
     public_rest = rest_client or CoinbaseRESTClient()
     risk_inputs = BrokerRiskInputs(
-        operator.broker,
+        broker,
         constraints=constraints,
         estimated_slippage=config.estimated_slippage,
         cooldown=config.cooldown,
         loss_state_path=config.loss_state_path,
     )
-    limits = RiskLimits(max_quote_age_seconds=capabilities.max_quote_age_seconds)
+    limits = RiskLimits(max_quote_age_seconds=broker.capabilities.max_quote_age_seconds)
     cycle = TradingCycle(
         strategy=strategy,
         execution=application.state.execution,
@@ -609,6 +672,7 @@ async def start_paper_runtime(
         ingestor=stream,
         engine=engine,
         system_events=getattr(application.state, "system_events", None),
+        load_rules=load_rules,
     )
     try:
         await runtime.start()
@@ -623,17 +687,21 @@ async def start_paper_runtime(
 async def resolve_constraints(
     config: PaperRuntimeConfig, broker: BrokerInterface
 ) -> dict[str, ExchangeConstraints]:
-    """Each traded symbol's exchange limits, or ``StartupGuardError`` when any is incomplete.
+    """Every traded symbol's exchange limits, or an error when any symbol's are incomplete.
 
     Without ``PAPER_ORDER_QUANTITIES`` the one symbol keeps the limits it always had: the
     broker's increments and ``PAPER_MIN_NOTIONAL``. With it, every symbol takes the venue's
     published rules (a read-only call), and the larger of the venue's and the configured
     minimum order value applies. A quantity that does not sit on its symbol's own step is
     refused here, before any order can be built.
+
+    ``ExchangeRulesUnavailable`` means the venue could not answer right now and retrying may
+    work (#206). Anything else that leaves a symbol without its rules is a ``StartupGuardError``.
     """
 
     capabilities = broker.capabilities
     result: dict[str, ExchangeConstraints] = {}
+    unavailable: tuple[str, Exception] | None = None
     for symbol in config.symbols:
         quantity = config.order_quantities[symbol]
         if not config.venue_rules:
@@ -654,7 +722,17 @@ async def resolve_constraints(
             try:
                 rules = await broker.get_symbol_rules(symbol)
             except Exception as exc:
-                logger.warning("exchange rules for %s could not be read", symbol, exc_info=True)
+                logger.warning(
+                    "exchange rules for %s could not be read: %s",
+                    symbol,
+                    describe_provider_failure(exc),
+                    exc_info=True,
+                    extra={"event": provider_failure_fields(exc)},
+                )
+                if is_transient_provider_failure(exc):
+                    # Read on: what another symbol's rules refuse must refuse the start now.
+                    unavailable = unavailable or (symbol, exc)
+                    continue
                 raise StartupGuardError(
                     f"the exchange rules for {symbol} could not be read; refusing to start"
                 ) from exc
@@ -675,6 +753,9 @@ async def resolve_constraints(
                     f"({constraints.quantity_increment})"
                 )
         result[symbol] = constraints
+    if unavailable is not None:
+        symbol, cause = unavailable
+        raise ExchangeRulesUnavailable(symbol) from cause
     return result
 
 

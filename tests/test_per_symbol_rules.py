@@ -16,7 +16,7 @@ import pytest
 from app.paper_runtime import PaperRuntimeConfig, resolve_constraints
 from app.trading import BrokerRiskInputs
 from brokers.gemini import GeminiBroker
-from brokers.http import ProviderHTTPError
+from brokers.http import ProviderError, ProviderHTTPError, is_transient_provider_failure
 from brokers.interface import SymbolRules
 from brokers.simulated import SimulatedBroker
 from core.guards import StartupGuardError
@@ -416,10 +416,13 @@ async def test_gemini_gives_no_rules_for_a_symbol_that_is_not_open() -> None:
 async def test_gemini_fails_when_the_details_name_another_symbol_or_the_symbol_is_unknown() -> None:
     broker, _ = _gemini_with_details()
 
-    with pytest.raises(ProviderHTTPError):
+    with pytest.raises(ProviderError, match="named another symbol") as wrong:
         await broker.get_symbol_rules("WRONG-USD")
-    with pytest.raises(ProviderHTTPError):
+    with pytest.raises(ProviderHTTPError) as unknown:
         await broker.get_symbol_rules("NOPE-USD")
+    # Neither is an outage, so neither may be waited out (#206).
+    assert not is_transient_provider_failure(wrong.value)
+    assert not is_transient_provider_failure(unknown.value)
     await broker.close()
 
 
