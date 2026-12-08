@@ -39,6 +39,7 @@ from brokers.http import (
     ProviderHTTPError,
     ProviderOrderRejectedError,
     ProviderTimeoutError,
+    UnusableResponseError,
     log_provider_failure,
     replacement_quantity,
 )
@@ -137,7 +138,7 @@ class GeminiBroker(BrokerInterface):
     async def get_quote(self, symbol: str) -> Quote:
         raw = await self._public("GET", f"/v2/ticker/{_gemini_symbol(symbol)}")
         if not isinstance(raw, Mapping):
-            raise ProviderHTTPError(502, "Gemini ticker response was not an object", payload=raw)
+            raise UnusableResponseError("Gemini ticker response was not an object")
         return Quote(
             symbol=symbol,
             bid=_decimal(raw.get("bid")),
@@ -179,14 +180,14 @@ class GeminiBroker(BrokerInterface):
 
         payload = await self._private("POST", "/v1/balances", {})
         if not isinstance(payload, list):
-            raise ProviderHTTPError(502, "Gemini balances response was not a list", payload=payload)
+            raise UnusableResponseError("Gemini balances response was not a list")
         now = utc_now()
         result = []
         for row in payload:
             if not isinstance(row, Mapping):
                 continue
             if row.get("amount") is None:
-                raise ProviderHTTPError(502, "Gemini balance row omitted its amount", payload=row)
+                raise UnusableResponseError("Gemini balance row omitted its amount")
             available = _decimal(row.get("available"), default=Decimal("0"))
             hold = max(Decimal("0"), _decimal(row.get("amount")) - available)
             if available or hold:

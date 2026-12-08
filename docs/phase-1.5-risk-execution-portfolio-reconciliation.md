@@ -169,6 +169,8 @@ On 2026-12-05 the limit was reached for the first time. The Gemini Sandbox answe
 
 The failed run sets the alert's severity, not the kill switch. Until #208 the alert looked only at the switch, so one HTTP 503 at 2026-12-07 17:48 UTC, two days into that halt, was sent as critical with "trading halted", although it was run 1 of 3 and halted nothing. A run that calls for a halt is critical; any other is a warning. If trading was halted before the run began, either one says "trading was already halted". The count of runs in a row still goes on while trading is halted.
 
+A response of an unexpected shape is one the venue sent with a successful status. Until #210 the adapters reported several of these as an HTTP 502 of their own, which counted as transient, so for example Gemini balances that were not a list did not halt trading until the third run. They now raise `UnusableResponseError`, which is never transient. An HTTP 502 the venue itself sends still is.
+
 ## Validation boundary
 
 The automated suite uses only `SimulatedBroker`, deterministic fixtures, and temporary local state. No provider credentials, exchange writes, or live trading are used. The delayed-fill fix has adapter-level fixture coverage, but its real Sandbox timing remains owner-run verification when a natural lag event occurs. Other adapter and end-to-end evidence remains in Phase 1.6 and the Phase 1 gate.

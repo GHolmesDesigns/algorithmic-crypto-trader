@@ -122,6 +122,14 @@ class ProviderTransportError(ProviderError):
     transient = True
 
 
+class UnusableResponseError(ProviderError):
+    """The venue answered successfully, but the answer cannot be used.
+
+    Never transient: this is not an outage, so it carries no HTTP status and reconciliation
+    halts on it at once. A failing status from the venue itself is a ``ProviderHTTPError``.
+    """
+
+
 # Statuses that say the venue could not answer right now, as opposed to refusing the request.
 _TRANSIENT_STATUS_CODES = frozenset({408, 429})
 

@@ -90,7 +90,7 @@ scope a client order ID is remembered, the HTTP status of a duplicate, and what
   full listing, never a narrower one.
 - The search returns "no such order" only when the listing reached its end. If
   the ten-page budget runs out, or Coinbase reports more pages without a
-  cursor, it raises `ProviderHTTPError` 502 and nothing is submitted. The
+  cursor, it raises `UnusableResponseError` and nothing is submitted. The
   engine then closes a new order as never sent (#143), so an unreadable search
   does not halt trading by itself.
 - Duplicate protection at Coinbase is documented but its scope and retention are

@@ -54,6 +54,7 @@ from brokers.http import (
     ProviderHTTPError,
     ProviderOrderRejectedError,
     ProviderTimeoutError,
+    UnusableResponseError,
     log_provider_failure,
     replacement_quantity,
 )
@@ -443,7 +444,7 @@ class CoinbaseBroker(BrokerInterface):
 
         payload = await self._private("GET", "/key_permissions")
         if not isinstance(payload, Mapping):
-            raise ProviderHTTPError(502, "key permissions response was not an object")
+            raise UnusableResponseError("key permissions response was not an object")
         return {
             name: payload.get(name) is True for name in ("can_view", "can_trade", "can_transfer")
         }
@@ -494,10 +495,10 @@ class CoinbaseBroker(BrokerInterface):
             cursor = _next_cursor(payload, cursor)
             if not cursor:
                 if isinstance(payload, Mapping) and payload.get("has_next") is True:
-                    raise ProviderHTTPError(502, "order search reported more pages but no cursor")
+                    raise UnusableResponseError("order search reported more pages but no cursor")
                 return None
-        raise ProviderHTTPError(
-            502, f"order search did not reach the end of its window in {ORDER_SEARCH_PAGES} pages"
+        raise UnusableResponseError(
+            f"order search did not reach the end of its window in {ORDER_SEARCH_PAGES} pages"
         )
 
     async def _paginate(
@@ -520,7 +521,7 @@ class CoinbaseBroker(BrokerInterface):
             cursor = _next_cursor(payload, cursor) if page else ""
             if not cursor:
                 return rows
-        raise ProviderHTTPError(502, f"{key} pagination exceeded {max_pages} pages")
+        raise UnusableResponseError(f"{key} pagination exceeded {max_pages} pages")
 
     async def cancel_order(self, client_order_id: str) -> Order | None:
         provider_id = self._provider_order_ids.get(client_order_id)
@@ -961,7 +962,7 @@ def _next_cursor(payload: Any, previous: str) -> str:
         return ""
     cursor = str(payload.get("cursor") or "")
     if cursor and cursor == previous:
-        raise ProviderHTTPError(502, "pagination cursor did not advance")
+        raise UnusableResponseError("pagination cursor did not advance")
     return cursor
 
 
