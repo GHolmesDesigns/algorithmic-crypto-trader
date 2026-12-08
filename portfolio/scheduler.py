@@ -14,7 +14,7 @@ from brokers.http import (
     is_transient_provider_failure,
     provider_failure_fields,
 )
-from core.models import Fill, Order, OrderStatus, utc_now
+from core.models import Fill, KillSwitchState, Order, OrderStatus, utc_now
 
 from portfolio.ledger import apply_fills
 from portfolio.reconciliation import (
@@ -29,8 +29,22 @@ logger = logging.getLogger(__name__)
 
 TERMINAL = frozenset({OrderStatus.FILLED, OrderStatus.CANCELED, OrderStatus.REJECTED})
 
+
+@dataclass(frozen=True, slots=True)
+class UnavailableRun:
+    """A run that could not read the broker, as reported to ``on_unavailable``.
+
+    ``halts`` says this failure calls for a halt. ``already_halted`` says trading was halted
+    before the run began, so a halt in place now is not this run's doing.
+    """
+
+    detail: str
+    halts: bool
+    already_halted: bool
+
+
 DivergenceHook = Callable[[tuple[Discrepancy, ...]], Awaitable[None]]
-UnavailableHook = Callable[[str], Awaitable[None]]
+UnavailableHook = Callable[[UnavailableRun], Awaitable[None]]
 ReconciledHook = Callable[[PortfolioState], Awaitable[object]]
 # Re-reads one order by client_order_id; ExecutionEngine.recover also persists it.
 OrderRefresher = Callable[[str], Awaitable[object]]
@@ -169,9 +183,11 @@ class ScheduledReconciler:
 
     async def run_once(self) -> ReconciliationResult | None:
         async with self.lock:
+            # Read first: the comparison itself may trip the switch.
+            already_halted = self.reconciler.kill_switch.state is KillSwitchState.HALTED
             outcome = await self._compare()
         if isinstance(outcome, _Unreadable):
-            await self._unavailable(outcome)
+            await self._unavailable(outcome, already_halted=already_halted)
             return None
         reported = await self._report(outcome)
         await self._reconciled(outcome.authoritative)
@@ -295,7 +311,7 @@ class ScheduledReconciler:
             key: fill for key, fill in authoritative.fills.items() if str(fill.order_id) in open_ids
         }
 
-    async def _unavailable(self, outcome: _Unreadable) -> None:
+    async def _unavailable(self, outcome: _Unreadable, *, already_halted: bool) -> None:
         in_a_row = self.status.consecutive_unavailable_runs + 1
         self.status = replace(
             self.status,
@@ -307,17 +323,20 @@ class ScheduledReconciler:
             last_discrepancies=0,
         )
         detail = outcome.detail
+        halts = not outcome.transient or in_a_row >= self.unavailable_threshold
         # With a threshold of 1 the failing read already halted trading (``trip_on_transient``).
         if outcome.transient and self.unavailable_threshold > 1:
-            if in_a_row >= self.unavailable_threshold:
+            if halts:
                 self.reconciler.kill_switch.trip(
                     f"broker unavailable for {in_a_row} reconciliation runs in a row"
                 )
                 detail = f"{detail}; unreadable for {in_a_row} runs in a row"
-            else:
+            elif not already_halted:
                 detail = (
                     f"{detail}; run {in_a_row} of {self.unavailable_threshold} before trading halts"
                 )
         logger.error("scheduled reconciliation unavailable: %s", detail)
         if self.on_unavailable is not None:
-            await self.on_unavailable(detail)
+            await self.on_unavailable(
+                UnavailableRun(detail, halts=halts, already_halted=already_halted)
+            )

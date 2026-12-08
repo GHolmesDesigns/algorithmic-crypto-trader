@@ -678,6 +678,10 @@ sends a warning alert, and tries again at the next interval. Trading is not
 halted yet, and no new position opens while the broker cannot be read. **Unavailable
 in a row** on the dashboard shows how close the system is to halting.
 
+If trading was already halted for another reason, the alert says **trading was
+already halted**. It is a warning for a brief outage and critical for a failure
+that would have halted trading. The earlier halt still needs its own review.
+
 1. Do nothing if the next run is **clean**. The count returns to zero.
 2. After three unavailable runs in a row trading halts and a critical alert is
    sent. At the default interval the third run comes about ten minutes after the

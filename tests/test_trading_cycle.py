@@ -27,7 +27,7 @@ from execution.audit import InMemoryAuditStore, OrderLineage, SqlAlchemyAuditSto
 from execution.engine import ExecutionEngine, InMemoryOrderStore, PersistenceUnavailable
 from portfolio.ledger import apply_fills
 from portfolio.reconciliation import PortfolioState, Reconciler
-from portfolio.scheduler import ScheduledReconciler
+from portfolio.scheduler import ScheduledReconciler, UnavailableRun
 from risk.engine import evaluate
 from risk.kill_switch import KillSwitch
 from sqlalchemy.exc import OperationalError
@@ -471,8 +471,8 @@ async def test_scheduler_trips_when_the_expected_portfolio_cannot_be_projected()
     switch = KillSwitch()
     reasons = []
 
-    async def unavailable(detail: str) -> None:
-        reasons.append(detail)
+    async def unavailable(run: UnavailableRun) -> None:
+        reasons.append(run.detail)
 
     scheduler = ScheduledReconciler(
         Reconciler(SimulatedBroker(), switch),
@@ -891,8 +891,8 @@ async def test_scheduler_reads_open_orders_itself_and_halts_when_it_cannot() -> 
 
     reasons: list[str] = []
 
-    async def unavailable(detail: str) -> None:
-        reasons.append(detail)
+    async def unavailable(run: UnavailableRun) -> None:
+        reasons.append(run.detail)
 
     async def unreachable(client_order_id: str) -> None:
         raise RuntimeError("venue down")
