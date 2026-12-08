@@ -88,8 +88,9 @@ scope a client order ID is remembered, the HTTP status of a duplicate, and what
   request. After a restart the search starts at the order's real saved creation
   time. An order with no saved record, or a store that cannot be read, gets the
   full listing, never a narrower one.
-- The search returns "no such order" only when the listing reached its end. If
-  the ten-page budget runs out, or Coinbase reports more pages without a
+- The search returns "no such order" only when the listing reached its end and
+  every page was a real page ([#212](#an-order-lookup-that-makes-no-sense-212)).
+  If the ten-page budget runs out, or Coinbase reports more pages without a
   cursor, it raises `UnusableResponseError` and nothing is submitted. The
   engine then closes a new order as never sent (#143), so an unreadable search
   does not halt trading by itself.
@@ -98,6 +99,62 @@ scope a client order ID is remembered, the HTTP status of a duplicate, and what
 
 Live behavior of the time filter is unverified until an owner-run read-only
 List Orders request is recorded here.
+
+## An order lookup that makes no sense (#212)
+
+`ExecutionEngine.submit` sends an order when the venue says it has none, and the administrator's
+close (`execution/closure.py`) closes a saved order on the same answer. Until #212 both adapters
+also returned `None` ("no such order") for an HTTP 200 reply that said nothing of the kind: an
+empty body, `null`, `{}`, a list of text, a web page, or `{"result": "error"}`. Through the real
+engine and adapters that sent an order a second time and let a close through, for an order the
+venue already held. `GeminiBroker` also read a web page or an error object as a `pending_submit`
+order it had never been told about, and scheduled reconciliation then compared that invented order
+with itself and came back clean. Both adapters also remembered the client order ID as the venue's
+own when a reply named no order, so a later lookup asked by an ID the venue never issued.
+
+**What counts now.** `get_order` returns `None` only for an answer that says the venue has no such
+order, and returns an `Order` only for a reply that is an order. Anything else raises
+`UnusableResponseError` (never transient, #210), so the engine does not send, the closer refuses,
+and reconciliation halts on its first run.
+
+| Venue and lookup | "No such order" (keeps working) | An order | Raises `UnusableResponseError` |
+| --- | --- | --- | --- |
+| Gemini `order/status`, by client order ID | HTTP 404; HTTP 200 with an empty list | A list with exactly one row carrying our `client_order_id`, an `order_id`, `executed_amount` and `is_live` or `is_cancelled` (others may sit beside it); a single object of that shape | Anything else: an empty body, `null`, `{}`, text, a web page, an error object, a list that holds rows but not ours, a row missing those fields, `trades` that is not a list |
+| Gemini `order/status`, by venue order ID | HTTP 404 | One object of that shape with the `order_id` asked for | The same, and an object naming another order or client order ID |
+| Coinbase Get Order | HTTP 404 | `{"order": {...}}` whose order has an `order_id` and a `status` | The same kinds of reply, including a `NOT_FOUND` body sent with HTTP 200 |
+| Coinbase List Orders (the search) | A page with `orders` a list, `has_next` false, and no row of ours | The row with our `client_order_id`, if it has an `order_id` and a `status` | A page whose `orders` is not a list of orders or whose `has_next` is not a boolean, plus the cases in "Coinbase order search" |
+
+The same check covers the pages the Coinbase account and fills reads share. Their key (`accounts`
+or `fills`) must be a list; a page without it used to read as an empty account or no fills, which
+for fills is the second half of the proof a close needs.
+
+**Evidence.**
+
+- **Gemini HTTP 404** for an order the venue never saw: seen in the production paper log on
+  2026-10-06 and 2026-10-08 (#119, #143). Gemini's Get Order Status page (read 2026-12-08) lists
+  404 among the answers and the state fields above, and says nothing of the by-client-ID list or of
+  what a 404 contains.
+- **Gemini empty list:** accepted since #35 as the answer when nothing matches; never recorded from
+  the Sandbox. **A list that holds only other orders** was read as "no such order" until #212. No
+  recorded reply has it, and a list of someone else's orders does not show that the venue has none
+  of ours, so the owner chose on 2026-12-08 to treat it as unusable. If the Sandbox ever answered
+  an unknown client order ID that way, new orders would be closed as never sent and three in a row
+  would halt trading.
+- **Coinbase:** List Orders documents `orders` and `has_next` as required (read 2026-12-08), and
+  the captured sandbox replies (2026-09-24) write empty lists as `[]`. Get Order's 404 body is
+  fixtured from the documentation (`tests/fixtures/coinbase/error_not_found.json`), not captured.
+  The adapter does not compare a Get Order reply's `order_id` with the one asked for, because
+  Coinbase's sandbox answers with its own fixed sample orders.
+- **Not recorded anywhere:** the body of a 404 from either venue. Both adapters read an HTTP 404 by
+  its status alone, so a 404 from something in front of the exchange would still be read as "no such
+  order". That is not changed here.
+
+**Out of scope.** Cancel and edit replies, Coinbase products and candles, what the adapters do with
+an unusable reply to *sending* an order (it is still saved as `pending_submit`, and the next lookup
+resolves it), and a fill row that leaves out its size or price.
+
+**Evidence status:** automated only (`tests/test_garbled_order_lookup.py`, over `httpx.MockTransport`).
+No exchange was contacted, and a reply like these cannot be forced from the Sandbox.
 
 ## ETH-USD Sandbox probe (#171)
 

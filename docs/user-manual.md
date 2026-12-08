@@ -756,8 +756,9 @@ The app refuses to close the order, and changes nothing, when:
 
 - the venue has any record of the order, or reports any fill for it. The order
   was received, so let startup recovery or reconciliation resolve it;
-- a lookup fails in any way, including a `5xx` error, a timeout, or an
-  authentication error. Only a definite "not found" answer counts. Try again
+- a lookup fails in any way, including a `5xx` error, a timeout, an
+  authentication error, or a reply that makes no sense, such as a blank page or
+  a maintenance page. Only a definite "not found" answer counts. Try again
   when the venue responds;
 - the order is no longer pending or unknown;
 - the closure cannot be saved to the audit history (`503`); or

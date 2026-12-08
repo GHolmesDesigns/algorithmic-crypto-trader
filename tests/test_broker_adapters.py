@@ -367,6 +367,8 @@ class SearchVenue:
             else:
                 page = self.pages.pop(0) if self.pages else {"orders": [], "has_next": False}
             return httpx.Response(200, json=page, request=request_)
+        if request_.url.path.endswith("/orders/historical/fills"):
+            return httpx.Response(200, json={"fills": [], "cursor": ""}, request=request_)
         return httpx.Response(
             200,
             json={"order": {"order_id": "44444444-4444-4444-8444-444444444444", "status": "OPEN"}},

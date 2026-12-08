@@ -339,12 +339,10 @@ class GeminiBroker(BrokerInterface):
             # is a failed lookup, and the caller that halts on it only gets the exception type.
             log_provider_failure(logger, "Gemini order status lookup", exc)
             raise
-        if isinstance(payload, list):
-            # Queried by client_order_id, the Sandbox answers with a list of orders.
-            payload = _only_order_for(payload, client_order_id)
-        if not payload:
+        row = _lookup_row(payload, client_order_id, provider_id)
+        if row is None:
             return None
-        order = self._order_from_payload(payload, request=request, client_order_id=client_order_id)
+        order = self._order_from_payload(row, request=request, client_order_id=client_order_id)
         self._orders[client_order_id] = order
         return order
 
@@ -460,7 +458,10 @@ class GeminiBroker(BrokerInterface):
         )
         request = request or self._requests.get(client_id) or _recovered_request(raw, client_id)
         provider_id = str(raw.get("order_id") or client_id)
-        self._provider_order_ids[client_id] = provider_id
+        if raw.get("order_id"):
+            # Only an ID the venue gave is remembered. A reply without one must not teach later
+            # lookups to ask by an ID that was never the venue's.
+            self._provider_order_ids[client_id] = provider_id
         if "trades" in raw:
             self._raw_fills[client_id] = tuple(raw.get("trades") or ())
         return Order(
@@ -486,6 +487,10 @@ def _only_order_for(rows: list[Any], client_order_id: str) -> Mapping[str, Any] 
 
     ``client_order_id`` is this system's idempotency key, so two venue orders sharing
     it mean a duplicate reached the venue. Recovery must stop for review, not choose.
+
+    An empty list says nothing matches, so it is the one list that means "no such order". A list
+    that holds something but not our order did not answer the question asked, and nothing in it
+    shows the venue has no such order.
     """
 
     matches = [
@@ -495,7 +500,52 @@ def _only_order_for(rows: list[Any], client_order_id: str) -> Mapping[str, Any] 
     ]
     if len(matches) > 1:
         raise ProviderError(f"{len(matches)} Gemini orders share one client_order_id")
+    if not matches and rows:
+        raise UnusableResponseError("Gemini order lookup listed orders but not the one asked for")
     return matches[0] if matches else None
+
+
+# Gemini always reports these on an order, however it was found (Get Order Status, checked
+# 2026-12-08). A row without them is not a status reading.
+_ORDER_STATE_FIELDS = ("is_live", "is_cancelled")
+
+
+def _lookup_row(
+    payload: Any, client_order_id: str, provider_id: str | None
+) -> Mapping[str, Any] | None:
+    """The one order a status lookup answered with, or ``None`` when the venue has no such order.
+
+    Only a reply that says so counts as "no such order": a list with nothing in it (what a lookup
+    by ``client_order_id`` answers when nothing matches). An HTTP 404 is read before this. Any
+    other reply that is not a whole order, such as an empty body, a web page, an error object, or
+    another order, raises ``UnusableResponseError``: the venue did not say the order is absent,
+    and the caller must not send it again or close it on that.
+    """
+
+    if isinstance(payload, list):
+        payload = _only_order_for(payload, client_order_id)
+        if payload is None:
+            return None
+    if not isinstance(payload, Mapping):
+        raise UnusableResponseError(
+            "Gemini order lookup answered with something that is not an order"
+        )
+    order_id = payload.get("order_id")
+    if order_id is None or str(order_id) == "":
+        raise UnusableResponseError("Gemini order lookup answered without an order ID")
+    if provider_id is not None and str(order_id) != provider_id:
+        raise UnusableResponseError("Gemini order lookup answered with another order")
+    echoed = payload.get("client_order_id")
+    if echoed is not None and str(echoed) != client_order_id:
+        raise UnusableResponseError("Gemini order lookup answered with another client_order_id")
+    if "executed_amount" not in payload or not any(f in payload for f in _ORDER_STATE_FIELDS):
+        raise UnusableResponseError("Gemini order lookup answered without the order's state")
+    trades = payload.get("trades")
+    if trades is not None and (
+        not isinstance(trades, list) or not all(isinstance(row, Mapping) for row in trades)
+    ):
+        raise UnusableResponseError("Gemini order lookup answered with trades that are not a list")
+    return payload
 
 
 def _gemini_symbol(symbol: str) -> str:
