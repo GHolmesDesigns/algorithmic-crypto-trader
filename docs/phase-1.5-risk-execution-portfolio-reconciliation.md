@@ -171,6 +171,17 @@ The failed run sets the alert's severity, not the kill switch. Until #208 the al
 
 A response of an unexpected shape is one the venue sent with a successful status. Until #210 the adapters reported several of these as an HTTP 502 of their own, which counted as transient, so for example Gemini balances that were not a list did not halt trading until the third run. They now raise `UnusableResponseError`, which is never transient. An HTTP 502 the venue itself sends still is.
 
+### A reply to an order lookup that makes no sense (#212)
+
+The same applies to a lookup of one order. Until #212 an HTTP 200 reply that was not an order, such as an empty body or a web page, could come back from an adapter as `None`, "the venue has no such order". The execution engine then sent the order (a second time, if the first had reached the venue), and the administrator's close accepted it as proof that the venue had never received the order. Now the adapter raises `UnusableResponseError`, and the answer is handled like any other failed lookup ([evidence and rule](phase-1.6-broker-adapters.md#an-order-lookup-that-makes-no-sense-212)):
+
+- **A new order** is not sent. The engine closes it as never sent and warns, and three in a row halt trading (#143, #145).
+- **A saved pending or unknown order** is not sent again and stays unresolved, so the trading loop's five-minute limit halts trading.
+- **An administrator's close** is refused as a failed lookup and changes nothing.
+- **Scheduled reconciliation** halts on the first run, as #210 set. On `main` before #212, a Gemini reply that was a web page or an error object became an invented order that replaced the tracked one, and the run came back clean.
+
+Owner decision, 2026-12-08: such a reply counts as no answer (the order is not sent), not as an immediate halt of trading.
+
 ## Validation boundary
 
 The automated suite uses only `SimulatedBroker`, deterministic fixtures, and temporary local state. No provider credentials, exchange writes, or live trading are used. The delayed-fill fix has adapter-level fixture coverage, but its real Sandbox timing remains owner-run verification when a natural lag event occurs. Other adapter and end-to-end evidence remains in Phase 1.6 and the Phase 1 gate.

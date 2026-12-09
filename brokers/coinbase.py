@@ -63,7 +63,8 @@ from brokers.interface import BrokerCapabilities, BrokerInterface
 logger = logging.getLogger(__name__)
 
 COINBASE_ORDER_NAMESPACE = UUID("8c3c7e68-982d-4e4f-93c1-6d5e7d2c52a1")
-COINBASE_SANDBOX_REST_URL = "https://api-sandbox.coinbase.com/api/v3/brokerage"
+COINBASE_SANDBOX_HOST = "api-sandbox.coinbase.com"
+COINBASE_SANDBOX_REST_URL = f"https://{COINBASE_SANDBOX_HOST}/api/v3/brokerage"
 # Page-size maximum documented for List Accounts, List Orders, and List Fills.
 PAGE_LIMIT = 250
 # Bounded request budgets: a listing that keeps paginating past these fails closed.
@@ -195,6 +196,9 @@ class CoinbaseBroker(BrokerInterface):
             raise ValueError("Coinbase broker requires an HTTPS base URL")
         self._base_url = base_url.rstrip("/")
         parsed = urlparse(self._base_url)
+        # The static sandbox answers Get Order with its own sample orders, whatever ID is asked
+        # for. Only there may a reply name another order than the one asked for.
+        self._sandbox = parsed.hostname == COINBASE_SANDBOX_HOST
         # JWT uri claims name the full request path, e.g. /api/v3/brokerage/accounts.
         self._path_prefix = parsed.path
         self._auth_token = auth_token
@@ -405,7 +409,7 @@ class CoinbaseBroker(BrokerInterface):
                     return None
                 log_provider_failure(logger, "Coinbase order lookup", exc)
                 raise
-            raw = None if _is_missing(payload) else payload
+            raw = _order_row(payload, provider_id, same_id=not self._sandbox)
         else:
             # A timed-out submission has no venue order ID yet. Coinbase documents no
             # lookup by client_order_id, so search recent orders for it.
@@ -489,12 +493,13 @@ class CoinbaseBroker(BrokerInterface):
         for _ in range(ORDER_SEARCH_PAGES):
             page_params = dict(params, cursor=cursor) if cursor else params
             payload = await self._private("GET", "/orders/historical/batch", params=page_params)
-            for row in _rows(payload, "orders"):
+            rows = _listing(payload, "orders", needs_has_next=True)
+            for row in rows:
                 if str(row.get("client_order_id")) == client_order_id:
-                    return row
+                    return _order_row(row, None)
             cursor = _next_cursor(payload, cursor)
             if not cursor:
-                if isinstance(payload, Mapping) and payload.get("has_next") is True:
+                if payload.get("has_next") is True:
                     raise UnusableResponseError("order search reported more pages but no cursor")
                 return None
         raise UnusableResponseError(
@@ -516,7 +521,7 @@ class CoinbaseBroker(BrokerInterface):
             payload = await self._private(
                 "GET", path, params=dict(base, cursor=cursor) if cursor else base
             )
-            page = _rows(payload, key)
+            page = _listing(payload, key)
             rows.extend(page)
             cursor = _next_cursor(payload, cursor) if page else ""
             if not cursor:
@@ -724,7 +729,10 @@ class CoinbaseBroker(BrokerInterface):
         )
         request = request or self._requests.get(client_id) or _recovered_request(raw, client_id)
         provider_id = str(raw.get("order_id") or raw.get("id") or client_id)
-        self._provider_order_ids[client_id] = provider_id
+        if raw.get("order_id") or raw.get("id"):
+            # Only an ID the venue gave is remembered. A reply without one must not teach later
+            # lookups to ask by an ID that was never the venue's.
+            self._provider_order_ids[client_id] = provider_id
         status = _order_status(raw, request.quantity)
         return Order(
             order_id=_provider_uuid(provider_id),
@@ -966,8 +974,49 @@ def _next_cursor(payload: Any, previous: str) -> str:
     return cursor
 
 
-def _is_missing(payload: Any) -> bool:
-    return isinstance(payload, Mapping) and str(payload.get("error") or "").lower() in {
-        "not_found",
-        "order_not_found",
-    }
+def _listing(payload: Any, key: str, *, needs_has_next: bool = False) -> list[Mapping[str, Any]]:
+    """The rows of one listing page, or ``UnusableResponseError`` when it is not a listing page.
+
+    Coinbase documents ``key`` as a list on every page (and ``has_next`` on List Orders). Anything
+    else, such as an empty body, a web page, or an error object sent with HTTP 200, is not an empty
+    result: reading it as one would end a search or a fills read as if the venue had nothing.
+    """
+
+    rows = payload.get(key) if isinstance(payload, Mapping) else None
+    if not isinstance(rows, list) or not all(isinstance(row, Mapping) for row in rows):
+        raise UnusableResponseError(f"Coinbase {key} listing was not a list of {key}")
+    if needs_has_next and not isinstance(payload.get("has_next"), bool):
+        raise UnusableResponseError(f"Coinbase {key} listing did not say whether it had more pages")
+    return rows
+
+
+def _order_row(
+    payload: Any, provider_id: str | None, *, same_id: bool = False
+) -> Mapping[str, Any]:
+    """One whole order from Get Order (``{"order": {...}}``) or a List Orders row.
+
+    A venue that answers an order lookup with anything else has not said the order is absent
+    (that is an HTTP 404, read before this). ``provider_id`` is the venue ID that was asked for,
+    which selects the Get Order shape. With ``same_id`` the row must be that order: a reply about
+    another order is not this order's state, and taking it would also replace the remembered venue
+    ID. The caller turns ``same_id`` off only for Coinbase's sandbox, which answers with fixed
+    sample orders whatever ID is asked for (see the captured replies).
+    """
+
+    row = (
+        payload.get("order")
+        if provider_id is not None and isinstance(payload, Mapping)
+        else payload
+    )
+    if not isinstance(row, Mapping):
+        raise UnusableResponseError(
+            "Coinbase order lookup answered with something that is not an order"
+        )
+    order_id = row.get("order_id")
+    if not isinstance(order_id, str) or not order_id:
+        raise UnusableResponseError("Coinbase order lookup answered without an order ID")
+    if same_id and provider_id is not None and order_id != provider_id:
+        raise UnusableResponseError("Coinbase order lookup answered with another order")
+    if not isinstance(row.get("status"), str) or not row["status"]:
+        raise UnusableResponseError("Coinbase order lookup answered without the order's status")
+    return row

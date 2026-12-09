@@ -17,7 +17,12 @@ from uuid import uuid4
 import httpx
 import pytest
 from brokers.gemini import GeminiBroker
-from brokers.http import AmbiguousSubmissionError, ProviderError, ProviderOrderRejectedError
+from brokers.http import (
+    AmbiguousSubmissionError,
+    ProviderError,
+    ProviderOrderRejectedError,
+    UnusableResponseError,
+)
 from core.models import OrderRequest, OrderSide, OrderStatus, OrderType, RiskApproval
 from core.resilience import TokenBucketRateLimiter
 from execution.engine import ExecutionEngine, InMemoryOrderStore
@@ -557,7 +562,9 @@ def test_our_order_is_picked_from_a_list_and_duplicates_are_never_guessed() -> N
     other = {"client_order_id": "someone-else", "order_id": "2"}
     assert _only_order_for([other, ours, "not-an-order"], "ours") == ours
     assert _only_order_for([], "ours") is None
-    assert _only_order_for([other], "ours") is None
+    # A list that holds only other orders did not answer the question (#212).
+    with pytest.raises(UnusableResponseError, match="not the one asked for"):
+        _only_order_for([other], "ours")
     with pytest.raises(ProviderError, match="share one client_order_id"):
         _only_order_for([ours, dict(ours, order_id="3")], "ours")
 

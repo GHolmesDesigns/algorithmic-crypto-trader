@@ -141,7 +141,8 @@ quantity it shows their size-weighted average instead, labelled **from our fills
   transaction) only when the venue answers not-found and returns no fill. It
   refuses, with the order unchanged, an incomplete request (`422`), an unknown
   order (`404`), an order that is not pending or unknown, or one the venue has a
-  record of or fills for (`409`), any failed lookup (`502`), and a closure that
+  record of or fills for (`409`), any failed lookup, including a reply that makes no
+  sense (`502`), and a closure that
   cannot be saved (`503`). It can only read from the venue, never changes the
   kill switch, tells the scheduled reconciler to stop tracking the order, and
   alerts on a close and on a refused attempt. The dashboard lists the saved
