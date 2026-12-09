@@ -63,7 +63,8 @@ from brokers.interface import BrokerCapabilities, BrokerInterface
 logger = logging.getLogger(__name__)
 
 COINBASE_ORDER_NAMESPACE = UUID("8c3c7e68-982d-4e4f-93c1-6d5e7d2c52a1")
-COINBASE_SANDBOX_REST_URL = "https://api-sandbox.coinbase.com/api/v3/brokerage"
+COINBASE_SANDBOX_HOST = "api-sandbox.coinbase.com"
+COINBASE_SANDBOX_REST_URL = f"https://{COINBASE_SANDBOX_HOST}/api/v3/brokerage"
 # Page-size maximum documented for List Accounts, List Orders, and List Fills.
 PAGE_LIMIT = 250
 # Bounded request budgets: a listing that keeps paginating past these fails closed.
@@ -195,6 +196,9 @@ class CoinbaseBroker(BrokerInterface):
             raise ValueError("Coinbase broker requires an HTTPS base URL")
         self._base_url = base_url.rstrip("/")
         parsed = urlparse(self._base_url)
+        # The static sandbox answers Get Order with its own sample orders, whatever ID is asked
+        # for. Only there may a reply name another order than the one asked for.
+        self._sandbox = parsed.hostname == COINBASE_SANDBOX_HOST
         # JWT uri claims name the full request path, e.g. /api/v3/brokerage/accounts.
         self._path_prefix = parsed.path
         self._auth_token = auth_token
@@ -405,7 +409,7 @@ class CoinbaseBroker(BrokerInterface):
                     return None
                 log_provider_failure(logger, "Coinbase order lookup", exc)
                 raise
-            raw = _order_row(payload, provider_id)
+            raw = _order_row(payload, provider_id, same_id=not self._sandbox)
         else:
             # A timed-out submission has no venue order ID yet. Coinbase documents no
             # lookup by client_order_id, so search recent orders for it.
@@ -986,13 +990,17 @@ def _listing(payload: Any, key: str, *, needs_has_next: bool = False) -> list[Ma
     return rows
 
 
-def _order_row(payload: Any, provider_id: str | None) -> Mapping[str, Any]:
+def _order_row(
+    payload: Any, provider_id: str | None, *, same_id: bool = False
+) -> Mapping[str, Any]:
     """One whole order from Get Order (``{"order": {...}}``) or a List Orders row.
 
     A venue that answers an order lookup with anything else has not said the order is absent
     (that is an HTTP 404, read before this). ``provider_id`` is the venue ID that was asked for,
-    which selects the Get Order shape. The row's own ID is not compared with it: Coinbase's
-    sandbox answers with fixed sample orders whatever ID is asked for (see the captured replies).
+    which selects the Get Order shape. With ``same_id`` the row must be that order: a reply about
+    another order is not this order's state, and taking it would also replace the remembered venue
+    ID. The caller turns ``same_id`` off only for Coinbase's sandbox, which answers with fixed
+    sample orders whatever ID is asked for (see the captured replies).
     """
 
     row = (
@@ -1007,6 +1015,8 @@ def _order_row(payload: Any, provider_id: str | None) -> Mapping[str, Any]:
     order_id = row.get("order_id")
     if not isinstance(order_id, str) or not order_id:
         raise UnusableResponseError("Coinbase order lookup answered without an order ID")
+    if same_id and provider_id is not None and order_id != provider_id:
+        raise UnusableResponseError("Coinbase order lookup answered with another order")
     if not isinstance(row.get("status"), str) or not row["status"]:
         raise UnusableResponseError("Coinbase order lookup answered without the order's status")
     return row

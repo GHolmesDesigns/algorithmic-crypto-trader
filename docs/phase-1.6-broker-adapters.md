@@ -119,10 +119,24 @@ and reconciliation halts on its first run.
 
 | Venue and lookup | "No such order" (keeps working) | An order | Raises `UnusableResponseError` |
 | --- | --- | --- | --- |
-| Gemini `order/status`, by client order ID | HTTP 404; HTTP 200 with an empty list | A list with exactly one row carrying our `client_order_id`, an `order_id`, `executed_amount` and `is_live` or `is_cancelled` (others may sit beside it); a single object of that shape | Anything else: an empty body, `null`, `{}`, text, a web page, an error object, a list that holds rows but not ours, a row missing those fields, `trades` that is not a list |
+| Gemini `order/status`, by client order ID | HTTP 404; HTTP 200 with an empty list | A list with exactly one row carrying our `client_order_id`, an `order_id`, `executed_amount` and `is_live` or `is_cancelled` (others may sit beside it); a single object of that shape | Anything else: an empty body, `null`, `{}`, text, a web page, an error object, a list that holds rows but not ours, a row missing those fields or holding unusable values (see below), `trades` that is not a list |
 | Gemini `order/status`, by venue order ID | HTTP 404 | One object of that shape with the `order_id` asked for | The same, and an object naming another order or client order ID |
-| Coinbase Get Order | HTTP 404 | `{"order": {...}}` whose order has an `order_id` and a `status` | The same kinds of reply, including a `NOT_FOUND` body sent with HTTP 200 |
+| Coinbase Get Order | HTTP 404 | `{"order": {...}}` whose order has the `order_id` asked for and a `status` | The same kinds of reply, including a `NOT_FOUND` body sent with HTTP 200 and an order with a different `order_id` (except on the sandbox host, below) |
 | Coinbase List Orders (the search) | A page with `orders` a list, `has_next` false, and no row of ours | The row with our `client_order_id`, if it has an `order_id` and a `status` | A page whose `orders` is not a list of orders or whose `has_next` is not a boolean, plus the cases in "Coinbase order search" |
+
+**Values, not only keys (Gemini).** A row that has `executed_amount` and a state flag as keys is
+still refused when their values cannot be used: `executed_amount` must be a finite, non-negative
+number (a string or a JSON number, never `null`, text, `NaN`, a boolean or a list), `is_live` and
+`is_cancelled` must be booleans, and `avg_execution_price` and `timestampms`, when sent, must read
+as a price and as a time. Without this, `executed_amount: null` read as an order with nothing
+filled, and text in that field crashed the adapter with an error that was not a `ProviderError`, so
+the engine and the closer did not treat it as a failed lookup.
+
+**Another order's reply (Coinbase).** A Get Order reply whose `order_id` differs from the one asked
+for is refused. Taking it would have built an order from another order's state and replaced the
+remembered venue ID, so later fills and cancels would have targeted the other order. The sandbox
+host `api-sandbox.coinbase.com` is the one exception, because it answers with fixed sample orders
+whatever ID is asked for; the adapter recognises it by the exact host of its base URL.
 
 The same check covers the pages the Coinbase account and fills reads share. Their key (`accounts`
 or `fills`) must be a list; a page without it used to read as an empty account or no fills, which
@@ -143,8 +157,8 @@ for fills is the second half of the proof a close needs.
 - **Coinbase:** List Orders documents `orders` and `has_next` as required (read 2026-12-08), and
   the captured sandbox replies (2026-09-24) write empty lists as `[]`. Get Order's 404 body is
   fixtured from the documentation (`tests/fixtures/coinbase/error_not_found.json`), not captured.
-  The adapter does not compare a Get Order reply's `order_id` with the one asked for, because
-  Coinbase's sandbox answers with its own fixed sample orders.
+  The adapter compares a Get Order reply's `order_id` with the one asked for everywhere except the
+  sandbox host, because Coinbase's sandbox answers with its own fixed sample orders.
 - **Not recorded anywhere:** the body of a 404 from either venue. Both adapters read an HTTP 404 by
   its status alone, so a 404 from something in front of the exchange would still be read as "no such
   order". That is not changed here.

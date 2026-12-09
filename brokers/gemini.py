@@ -11,7 +11,7 @@ import logging
 import time
 from collections.abc import Mapping
 from datetime import UTC, datetime
-from decimal import ROUND_DOWN, ROUND_UP, Decimal
+from decimal import ROUND_DOWN, ROUND_UP, Decimal, InvalidOperation
 from typing import Any
 from urllib.parse import urlparse
 from uuid import UUID, uuid5
@@ -538,14 +538,51 @@ def _lookup_row(
     echoed = payload.get("client_order_id")
     if echoed is not None and str(echoed) != client_order_id:
         raise UnusableResponseError("Gemini order lookup answered with another client_order_id")
-    if "executed_amount" not in payload or not any(f in payload for f in _ORDER_STATE_FIELDS):
-        raise UnusableResponseError("Gemini order lookup answered without the order's state")
+    _require_order_state(payload)
     trades = payload.get("trades")
     if trades is not None and (
         not isinstance(trades, list) or not all(isinstance(row, Mapping) for row in trades)
     ):
         raise UnusableResponseError("Gemini order lookup answered with trades that are not a list")
     return payload
+
+
+def _require_order_state(payload: Mapping[str, Any]) -> None:
+    """Raise ``UnusableResponseError`` unless the order's state fields hold usable values.
+
+    Having the keys is not enough. ``executed_amount: null`` would read as an order with nothing
+    filled, a state flag that is not a boolean would be read as "not live", and a value that is
+    not a number would crash the adapter with an error nobody treats as a failed lookup.
+    """
+
+    if not _is_amount(payload.get("executed_amount")):
+        raise UnusableResponseError("Gemini order lookup answered without the order's filled size")
+    flags = [payload[name] for name in _ORDER_STATE_FIELDS if name in payload]
+    if not flags or not all(isinstance(flag, bool) for flag in flags):
+        raise UnusableResponseError("Gemini order lookup answered without the order's state")
+    price = payload.get("avg_execution_price")
+    if price is not None and not _is_amount(price):
+        raise UnusableResponseError("Gemini order lookup answered with an unusable fill price")
+    stamp = payload.get("timestampms")
+    if stamp is not None:
+        try:
+            _timestamp(stamp)
+        except (TypeError, ValueError, OverflowError, OSError):
+            raise UnusableResponseError(
+                "Gemini order lookup answered with an unusable order time"
+            ) from None
+
+
+def _is_amount(value: Any) -> bool:
+    """Whether ``value`` is a finite, non-negative number, as a string or a JSON number."""
+
+    if isinstance(value, bool) or not isinstance(value, str | int | float):
+        return False
+    try:
+        amount = Decimal(str(value))
+    except InvalidOperation:
+        return False
+    return amount.is_finite() and amount >= 0
 
 
 def _gemini_symbol(symbol: str) -> str:

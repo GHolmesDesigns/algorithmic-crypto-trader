@@ -19,7 +19,7 @@ from uuid import uuid4
 
 import httpx
 import pytest
-from brokers.coinbase import CoinbaseBroker
+from brokers.coinbase import COINBASE_SANDBOX_REST_URL, CoinbaseBroker
 from brokers.gemini import GeminiBroker
 from brokers.http import UnusableResponseError, is_transient_provider_failure
 from core.models import (
@@ -489,6 +489,187 @@ async def test_gemini_asked_by_venue_id_does_not_accept_another_order() -> None:
     exchange = Exchange("gemini", lookup=other)
     broker = broker_for(exchange)
     broker._provider_order_ids[key] = "123"
+
+    with pytest.raises(UnusableResponseError, match="another order"):
+        await broker.get_order(key)
+    await broker.close()
+
+
+# A row can have every field and still not be a status reading: the keys are there but the values
+# are not. Each of these would read as an order with nothing filled, or as one that is not live, or
+# would crash the adapter with an error nobody treats as a failed lookup.
+UNUSABLE_GEMINI_VALUES: dict[str, dict[str, Any]] = {
+    "filled size is null": {"executed_amount": None},
+    "filled size is text": {"executed_amount": "n/a"},
+    "filled size is not a number": {"executed_amount": "NaN"},
+    "filled size is negative": {"executed_amount": "-1"},
+    "filled size is a boolean": {"executed_amount": True},
+    "filled size is a list": {"executed_amount": ["0"]},
+    "is_live is null": {"is_live": None},
+    "is_live is text": {"is_live": "false"},
+    "is_cancelled is a number": {"is_cancelled": 0},
+    "fill price is text": {"avg_execution_price": "n/a"},
+    "order time is text": {"timestampms": "soon"},
+    "order time is out of range": {"timestampms": "inf"},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", list(UNUSABLE_GEMINI_VALUES))
+@pytest.mark.parametrize("as_list", [True, False], ids=["by client ID", "by venue ID"])
+async def test_gemini_does_not_read_an_order_whose_state_fields_hold_unusable_values(
+    change: str, as_list: bool
+) -> None:
+    key = str(uuid4())
+    row = dict(gemini_order(key), **UNUSABLE_GEMINI_VALUES[change])
+    broker = broker_for(Exchange("gemini", lookup={"json": [row] if as_list else row}))
+    if not as_list:
+        broker._provider_order_ids[key] = "123"
+
+    with pytest.raises(UnusableResponseError) as lookup:
+        await broker.get_order(key)
+    await broker.close()
+
+    assert is_transient_provider_failure(lookup.value) is False
+    assert key not in broker._orders
+
+
+@pytest.mark.asyncio
+async def test_gemini_still_reads_an_order_whose_values_are_numbers_or_strings() -> None:
+    key = str(uuid4())
+    row = dict(
+        gemini_order(key, live=False),
+        executed_amount=0.01,
+        avg_execution_price="100.5",
+        timestampms=1727179200000.0,
+    )
+    broker = broker_for(Exchange("gemini", lookup={"json": [row]}))
+
+    order = await broker.get_order(key)
+    await broker.close()
+
+    assert order is not None and order.status is OrderStatus.FILLED
+    assert order.filled_quantity == Decimal("0.01")
+
+
+@pytest.mark.asyncio
+async def test_a_null_filled_size_is_not_an_unfilled_order_to_the_engine() -> None:
+    # Read as zero filled, this reply sent an order that may have filled back as pending.
+    store, request, approval = saved_unresolved()
+    key = str(request.client_order_id)
+    exchange = Exchange("gemini", lookup={"json": [dict(gemini_order(key), executed_amount=None)]})
+    broker = broker_for(exchange)
+
+    with pytest.raises(UnusableResponseError):
+        await ExecutionEngine(broker, store).submit(request, approval)
+    await broker.close()
+
+    assert exchange.created == [] and store.get(key).status is OrderStatus.UNKNOWN
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_filled_size_refuses_a_close_instead_of_crashing_it() -> None:
+    store, request, _ = saved_unresolved(OrderStatus.PENDING_SUBMIT)
+    key = str(request.client_order_id)
+    row = dict(gemini_order(key), executed_amount="n/a")
+    broker = broker_for(Exchange("gemini", lookup={"json": [row]}))
+
+    outcome = await OrderCloser(broker, store).close(key, actor="admin", reason="INC-212")
+    await broker.close()
+
+    assert outcome.code is ClosureCode.LOOKUP_FAILED and not outcome.closed
+    assert store.get(key).status is OrderStatus.PENDING_SUBMIT
+
+
+# --- Coinbase: a reply about another order is not this order's state ---
+
+
+def other_coinbase_order(key: str) -> Reply:
+    return {"json": {"order": dict(coinbase_order(key), order_id="22222222-2222-4222-8222-2222")}}
+
+
+@pytest.mark.asyncio
+async def test_coinbase_get_order_does_not_take_another_orders_state_as_ours() -> None:
+    key = str(uuid4())
+    broker = broker_for(Exchange("coinbase", lookup=other_coinbase_order(key)))
+    broker._provider_order_ids[key] = COINBASE_ORDER_ID
+
+    with pytest.raises(UnusableResponseError, match="another order") as lookup:
+        await broker.get_order(key)
+    await broker.close()
+
+    assert is_transient_provider_failure(lookup.value) is False
+    # The venue ID the adapter was given is not replaced by the one in the reply.
+    assert broker._provider_order_ids[key] == COINBASE_ORDER_ID and key not in broker._orders
+
+
+@pytest.mark.asyncio
+async def test_coinbase_does_not_send_or_close_on_a_reply_about_another_order() -> None:
+    store, request, approval = saved_unresolved()
+    key = str(request.client_order_id)
+    exchange = Exchange("coinbase", lookup=other_coinbase_order(key))
+    broker = broker_for(exchange)
+    broker._provider_order_ids[key] = COINBASE_ORDER_ID
+
+    with pytest.raises(UnusableResponseError):
+        await ExecutionEngine(broker, store).submit(request, approval)
+    outcome = await OrderCloser(broker, store).close(key, actor="admin", reason="INC-212")
+    await broker.close()
+
+    assert exchange.created == [] and outcome.code is ClosureCode.LOOKUP_FAILED
+    assert store.get(key).status is OrderStatus.UNKNOWN and store.closures == []
+
+
+@pytest.mark.asyncio
+async def test_coinbase_get_order_reads_the_order_that_was_asked_for() -> None:
+    key = str(uuid4())
+    reply = {"json": {"order": coinbase_order(key)}}
+    broker = broker_for(Exchange("coinbase", lookup=reply))
+    broker._provider_order_ids[key] = COINBASE_ORDER_ID
+
+    order = await broker.get_order(key)
+    await broker.close()
+
+    assert order is not None and order.status is OrderStatus.OPEN
+
+
+@pytest.mark.asyncio
+async def test_the_coinbase_sandbox_may_answer_with_its_own_sample_order() -> None:
+    # The static sandbox answers Get Order with fixed sample orders whatever ID is asked for.
+    key = str(uuid4())
+    exchange = Exchange("coinbase", lookup=other_coinbase_order(key))
+    broker = CoinbaseBroker(
+        auth_token="sandbox-needs-no-token",
+        base_url=COINBASE_SANDBOX_REST_URL,
+        client=httpx.AsyncClient(transport=httpx.MockTransport(exchange)),
+        rate_limiter=TokenBucketRateLimiter(10_000, 10_000),
+    )
+    broker._provider_order_ids[key] = COINBASE_ORDER_ID
+
+    order = await broker.get_order(key)
+    await broker.close()
+
+    assert order is not None and order.status is OrderStatus.OPEN
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "url",
+    [
+        pytest.param("https://api.coinbase.com/api/v3/brokerage", id="production"),
+        pytest.param("https://api-sandbox.coinbase.com.example.net/x", id="a lookalike host"),
+    ],
+)
+async def test_only_the_coinbase_sandbox_host_is_excused_from_the_order_id_check(url: str) -> None:
+    key = str(uuid4())
+    exchange = Exchange("coinbase", lookup=other_coinbase_order(key))
+    broker = CoinbaseBroker(
+        auth_token="test-token",
+        base_url=url,
+        client=httpx.AsyncClient(transport=httpx.MockTransport(exchange)),
+        rate_limiter=TokenBucketRateLimiter(10_000, 10_000),
+    )
+    broker._provider_order_ids[key] = COINBASE_ORDER_ID
 
     with pytest.raises(UnusableResponseError, match="another order"):
         await broker.get_order(key)
