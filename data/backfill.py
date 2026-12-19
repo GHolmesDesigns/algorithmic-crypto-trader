@@ -12,6 +12,10 @@ from data.storage import CandleStore
 from data.validation import MarketDataValidator
 
 
+class MissingCandles(RuntimeError):
+    """Coinbase answered, but closed bars the window needs are not there."""
+
+
 class CandleClient(Protocol):
     async def get_candles(
         self,
@@ -66,13 +70,13 @@ class HistoricalCandleBackfiller:
                 granularity=granularity,
             )
             if not candles:
-                raise RuntimeError("Coinbase returned no candles for a non-empty backfill page")
+                raise MissingCandles("Coinbase returned no candles for a non-empty backfill page")
             normalized = self.validator.validate_candles(candles, expected_interval=interval)
             page = tuple(candle for candle in normalized if cursor <= candle.opened_at < page_end)
             if not page:
-                raise RuntimeError("Coinbase candle page did not overlap the requested window")
+                raise MissingCandles("Coinbase candle page did not overlap the requested window")
             if page[0].opened_at != cursor or page[-1].opened_at != page_end - interval:
-                raise RuntimeError("Coinbase candle page contains an unexplained edge gap")
+                raise MissingCandles("Coinbase candle page contains an unexplained edge gap")
             written += self.store.upsert_many(page)
             cursor = page_end
         return written

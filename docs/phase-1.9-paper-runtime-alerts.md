@@ -33,7 +33,8 @@ a high below the open). The REST client skips any bucket outside the requested
 window before reading it, so that bucket can no longer fail the gap fill. Before
 #198 it did: on 2026-12-02 at 18:40 UTC one such gap fill stopped the market-data
 task and halted trading. A closed bucket that cannot be read still fails the gap
-fill and halts, as below.
+fill and halts, as below. Bars that are missing or unreachable wait instead
+(issue #214, below).
 
 Backtest, replay, and live modes do not start this runtime. This card does not
 change the live-mode guards or authorize Coinbase order placement.
@@ -63,6 +64,21 @@ change the live-mode guards or authorize Coinbase order placement.
   failure ended startup, so the container restarted in a loop with no dashboard,
   kill-switch API, or reconciliation. A symbol in `PAPER_SYMBOLS` that Coinbase
   does not list looks the same and never clears: correct the setting and restart.
+- Bars that cannot be loaded after the live feed drops, because of an outage (a
+  missing candle, an empty page, a gap or an implausible price jump in the
+  series, a timeout or connection error, an open circuit or exhausted request
+  budget, or HTTP 5xx, 408 or 429): the same as missing history at startup. The
+  feed stops, one critical `market_history_unavailable` alert says it dropped,
+  and no order can be placed. The load is retried every 60 seconds, and the feed
+  starts again by itself once every symbol's window is contiguous, with no app
+  restart; `market_history_loaded` then names the kill-switch state. The kill
+  switch is not tripped and never re-armed on this path. A later outage alerts
+  again. The owner chose resuming over halting on 2026-12-19 (issue #214),
+  after a Coinbase maintenance window left no candles for two hours and the feed
+  stayed down until a manual restart. Anything else that fails the gap fill still
+  halts, as an unexpected task exit does: a bar that breaks the candle rules, a reply
+  that is not candle data, a rejected request (other HTTP 4xx), or a failure to
+  save the candles or the gap-fill record.
 - Exchange order rules that cannot be read at startup for a reason that may clear
   on its own (a timeout, a connection error, an open circuit, or HTTP 5xx, 408 or
   429): the same as missing history above, with a critical
