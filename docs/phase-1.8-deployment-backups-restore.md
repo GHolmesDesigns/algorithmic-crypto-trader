@@ -134,10 +134,67 @@ systemctl status crypto-trader-backup.timer --no-pager
 Each run writes two artifacts: `trader-<UTC>.dump.age`, an encrypted PostgreSQL
 custom-format dump, and `trader-<UTC>.manifest.age`, an encrypted list of the
 migration version and the row count of every durable state table. Row counts
-are taken before and after the dump. If they differ, the run fails without
-uploading, and the timer's next run (or a manual start) retries. Temporary
-plaintext is deleted in an exit trap, and only the two `.age` files are copied
-off-box. The output contains only the two filenames.
+are taken before and after the dump. If they differ, that dump is thrown away
+and never encrypted or uploaded (see the next section). Temporary plaintext is
+deleted in an exit trap, and only the two `.age` files are copied off-box. The
+output contains only the two filenames.
+
+### Retries and the failure alert
+
+The app writes to the same tables while the backup runs: the five-minute candle
+close and trading cycle, and a reconciliation pass about every five minutes
+whose moment drifts, so it is not tied to the clock. A write inside the few
+seconds a dump takes makes the before and after counts differ. This discarded
+three nightly runs (2026-11-01, 2026-12-04 and 2026-12-20 UTC) before the script
+retried (issue #216).
+
+- **Quiet moment.** Every attempt, including the first, starts only between 60
+  and 210 seconds past a five-minute mark, which keeps it away from the candle
+  close and trading cycle. A run waits at most 150 seconds for that.
+- **Retry.** A discarded attempt is retried after 90 seconds, up to 3 attempts in
+  all. Each attempt takes a fresh pair of counts and a fresh dump; only an attempt
+  whose counts match is encrypted and uploaded, so an inconsistent backup is
+  never kept. After the last attempt the run exits 1, with nothing kept,
+  uploaded or left as plaintext. The retry's different moment is what covers the
+  reconciliation writes, which no clock window can dodge. The worst case is about
+  12 minutes.
+- **Settings.** These optional values go in `/etc/crypto-trader/backup.env`. Each
+  is checked against the bounds below, and a value outside them fails the run
+  with exit status 2 before any dump is taken.
+
+  | Setting | Default | Allowed | Meaning |
+  | --- | --- | --- | --- |
+  | `BACKUP_MAX_ATTEMPTS` | `3` | 1 to 5 | Attempts in all. |
+  | `BACKUP_RETRY_DELAY_SECONDS` | `90` | 10 to 600 | Pause after a discarded attempt. |
+  | `BACKUP_QUIET_START_SECONDS` | `60` | 0 to 299 | Earliest start, in seconds past a five-minute mark. |
+  | `BACKUP_QUIET_END_SECONDS` | `210` | 1 to 300 | Start before this many seconds past a mark. It must be above the start. |
+
+  `BACKUP_QUIET_START_SECONDS=0` with `BACKUP_QUIET_END_SECONDS=300` turns the
+  wait off. The Restart rehearsal workflow does this, because its disposable
+  stack places no trades.
+- **Alert.** When a run finally fails, for any reason (changed counts after the
+  last attempt, the copy, encryption, the upload, or a missing or invalid
+  setting), the script runs `python -m app.backup_alert <reason>` inside the app
+  container through `docker compose exec`. That sends one `backup_failed`
+  warning to the phone push and email destinations the app already uses (see
+  [Paper runtime and operator alerts](phase-1.9-paper-runtime-alerts.md)). The
+  container already holds the alert settings, so the host script, its unit and
+  `backup.env` never read or log a topic, token or address. A successful run, or
+  one that succeeds on a retry, sends nothing.
+- **What the alert does not do.** It is sent by a separate short-lived process, so
+  it does not appear in the dashboard's alert list. It cannot be sent while the
+  app container is down; the unit then still shows `failed` in `systemctl status
+  crypto-trader-backup.service` and the journal says `backup failure alert could
+  not be delivered`. An alert that cannot be sent never changes the run's exit
+  status. Only changed counts are retried: a failed copy, encryption or upload
+  is reported but not repeated until the next night.
+
+The new script and the alert command ship together: `app/backup_alert.py` is in
+the app image, so deploy with `sh deploy/drill.sh deploy <commit>`, which
+rebuilds it, before relying on the alert. Local tests stub `docker`, `age`,
+`rclone`, `date` and `sleep` and show the retry, the give-up and the unchanged
+success path; they are not evidence of a real alert reaching a phone, which
+needs a deliberately failing run on the server.
 
 ## Scratch restore verification
 

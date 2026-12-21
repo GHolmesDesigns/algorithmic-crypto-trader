@@ -144,6 +144,9 @@ jobs:
           export AGE_RECIPIENT=$(age-keygen -y "$RUNNER_TEMP/identity.txt")
           export BACKUP_REMOTE="$RUNNER_TEMP/offbox"
           export BACKUP_DIR="$RUNNER_TEMP/backups"
+          # This disposable stack places no trades, so there are no five-minute writes to wait
+          # out; 0 and 300 turn the script's quiet-moment wait off.
+          export BACKUP_QUIET_START_SECONDS=0 BACKUP_QUIET_END_SECONDS=300
           sh deploy/backup-postgres.sh | tee "$RUNNER_TEMP/backup.txt"
           dump=$(sed -n 's/^encrypted_backup=//p' "$RUNNER_TEMP/backup.txt")
           manifest=$(sed -n 's/^encrypted_manifest=//p' "$RUNNER_TEMP/backup.txt")
