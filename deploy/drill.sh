@@ -139,13 +139,16 @@ SQL
 # the kill switch paused. Each line gets the rule for what it is, and a line nobody has ruled
 # on is exact, so a table added to `counts` later is strict until someone decides otherwise.
 #   grow     rows the app appends on its own clock (broker snapshots, the equity curve, restart
-#            and heartbeat events): the count may rise, never fall
+#            and heartbeat events, and the signal and risk decision every trading cycle records,
+#            refused while the kill switch is paused, at each five-minute candle close): the count
+#            may rise, never fall
 #   candles  the watch feed's retention-managed cache: any count, except emptied
-#   exact    everything else: the migration version, signals, risk decisions, orders, fills,
-#            audit notes, discrepancies, and every system event except restart and heartbeat
+#   exact    everything else: the migration version, orders, fills, audit notes, discrepancies,
+#            and every system event except restart and heartbeat. Orders and fills stay exact so a
+#            paused app that placed an order still fails the drill.
 count_rule() {
   case $1 in
-    portfolio_snapshots | positions_snapshot | balances_snapshot | equity_curve | restart_events | heartbeat_events) echo grow ;;
+    signals | risk_decisions | portfolio_snapshots | positions_snapshot | balances_snapshot | equity_curve | restart_events | heartbeat_events) echo grow ;;
     market_candles) echo candles ;;
     *) echo exact ;;
   esac

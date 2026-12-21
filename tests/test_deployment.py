@@ -1036,9 +1036,47 @@ def test_drill_names_what_changed_when_the_app_restart_changes_a_protected_count
     assert "RESULT before-reboot: FAIL (1 failed checks)" in before.stdout
 
 
+@needs_sh
+def test_drill_passes_the_rows_a_trading_cycle_records_while_paused_and_rearms(tmp_path) -> None:
+    # The 2026-12-21 20:05 UTC drill: the baseline was taken before a five-minute candle closed,
+    # the app came back from the reboot as it closed, and the cycle recorded one signal and one
+    # (refused, because the kill switch was paused) risk decision for each of two coins.
+    env = drill_env(tmp_path)
+    write_counts(tmp_path / "counts.2.txt", signals="5", risk_decisions="5")
+
+    before = run_script("drill.sh", env, "before-reboot")
+
+    assert before.returncode == 0, before.stdout + before.stderr
+    assert "CHECK app-restart-rows: PASS row counts unchanged" in before.stdout
+
+    write_counts(tmp_path / "counts.3.txt", signals="7", risk_decisions="7")
+    after = run_script("drill.sh", env, "after-reboot")
+
+    assert after.returncode == 0, after.stdout + after.stderr
+    assert "CHECK reboot-rows: PASS row counts unchanged" in after.stdout
+    assert "CHECK rearm: PASS state=running" in after.stdout
+    assert "INFO kill switch left running (was running before the drill)" in after.stdout
+    assert "INFO   signals=7" in after.stdout
+    assert "INFO   risk_decisions=7" in after.stdout
+    assert (tmp_path / "rearm-role").read_text().strip() == "admin"
+
+
+@needs_sh
+def test_drill_still_fails_on_an_order_that_arrives_with_a_cycle_while_paused(tmp_path) -> None:
+    # A cycle's signals and decisions are fine; an order or fill from the same window is not,
+    # because a paused kill switch must stop every new order.
+    after = drill_after_reboot(
+        tmp_path,
+        {},
+        {"signals": "5", "risk_decisions": "5", "orders": "3", "fills": "5"},
+    )
+
+    assert_paused_after_a_row_failure(tmp_path, after, "fills 4->5;orders 2->3")
+    rows_line = next(line for line in after.stdout.splitlines() if "reboot-rows" in line)
+    assert rows_line.endswith("fills 4->5;orders 2->3"), rows_line
+
+
 PROTECTED_COUNTS = {
-    "signals": 3,
-    "risk_decisions": 3,
     "orders": 2,
     "fills": 4,
     "discrepancies": 1,
@@ -1064,6 +1102,8 @@ def test_drill_fails_when_a_decision_or_audit_count_moves_either_way(tmp_path, n
 @pytest.mark.parametrize(
     "name",
     [
+        "signals",
+        "risk_decisions",
         "portfolio_snapshots",
         "positions_snapshot",
         "balances_snapshot",
@@ -1082,6 +1122,8 @@ def test_drill_fails_when_a_table_that_may_only_grow_loses_rows(tmp_path, name) 
 @pytest.mark.parametrize(
     "name",
     [
+        "signals",
+        "risk_decisions",
         "portfolio_snapshots",
         "positions_snapshot",
         "balances_snapshot",
