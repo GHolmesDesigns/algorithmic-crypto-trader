@@ -178,6 +178,32 @@ If the server requires authentication, set both `ALERT_SMTP_USERNAME` and
 `ALERT_SMTP_PASSWORD`. Keep every real value in the protected deployment
 environment, never in Git or issue comments.
 
+## Nightly backup failure
+
+The nightly encrypted backup (`deploy/backup-postgres.sh`) sends one alert when a
+run has finally failed (issue #216). It retries a dump whose row counts changed
+up to three times, away from the five-minute marks, and alerts only after the
+last attempt, or at once for any other failure: the copy, encryption, the upload,
+or a missing or invalid backup setting.
+
+- Condition `backup_failed`, severity `warning` (an ordinary push, not the urgent
+  one a halt uses). The text says that trading is not affected and that earlier
+  backups are untouched.
+- It goes to the same phone push and email destinations as every other alert. The
+  host script runs `python -m app.backup_alert <reason>` inside the app container
+  with `docker compose exec`, so the alert settings stay in the container's
+  environment and never reach the host script, its unit or `backup.env`.
+- The reason is one of `rows_changed`, `dump_failed`, `encrypt_failed`,
+  `upload_failed`, `settings` or `failed`, and the command writes the text itself.
+  No setting value, token, address or file name is placed in the text, the
+  command's output or the journal.
+- Exit status of the command: 0 when at least one destination was sent, 2 for
+  invalid alert settings, 3 when no destination is configured, 4 when every
+  destination failed. The backup script reports a failed alert in the journal and
+  keeps its own exit status.
+- It is a separate process, so it is not added to the dashboard's alert list, and
+  it cannot be sent while the app container is down.
+
 ## Operator evidence
 
 `/operator/state` and the server-rendered dashboard expose:

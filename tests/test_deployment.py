@@ -38,26 +38,68 @@ MANIFEST = [
     "discrepancies=0",
 ]
 
+# A moment that is exactly on a five-minute mark; the backup script's clock starts 100 s past it,
+# inside the quiet part of the bucket.
+FIVE_MINUTE_MARK = 1_700_000_100
+
 # Stubs stand in for the host tools. They record calls and never touch a real
 # database, encryption key, or remote.
 STUBS = {
     "docker": """#!/bin/sh
 echo "docker $*" >> "$STUB_LOG"
 case "$*" in
-  *pg_dump*) printf 'PGDMP-plain-dump' ;;
+  *"python -m app.backup_alert"*) exit "${FAKE_ALERT_STATUS:-0}" ;;
+  *pg_dump*)
+    [ -z "${FAKE_DUMP_FAILS:-}" ] || exit 1
+    dumps=$(cat "$STUB_DIR/dump-calls" 2>/dev/null || echo 0)
+    dumps=$((dumps + 1))
+    echo "$dumps" > "$STUB_DIR/dump-calls"
+    if [ -n "${FAKE_DUMP_SECONDS:-}" ]; then
+      now=$(cat "$STUB_DIR/clock")
+      echo $((now + FAKE_DUMP_SECONDS)) > "$STUB_DIR/clock"
+    fi
+    if [ -n "${FAKE_NUMBER_DUMPS:-}" ]; then
+      printf 'PGDMP-plain-dump-%s' "$dumps"
+    else
+      printf 'PGDMP-plain-dump'
+    fi ;;
   *psql*)
     count=$(cat "$STUB_DIR/psql-calls" 2>/dev/null || echo 0)
     count=$((count + 1))
     echo "$count" > "$STUB_DIR/psql-calls"
-    if [ "$count" -gt 1 ] && [ -n "${FAKE_MANIFEST_AFTER:-}" ]; then
+    # Odd calls are the counts taken before a dump and even calls the counts taken after it.
+    # FAKE_MANIFEST_AFTER changes the after-count of the first FAKE_CHANGING_ATTEMPTS attempts.
+    attempt=$(((count + 1) / 2))
+    if [ $((count % 2)) -eq 0 ] && [ -n "${FAKE_MANIFEST_AFTER:-}" ] \\
+        && [ "$attempt" -le "${FAKE_CHANGING_ATTEMPTS:-99}" ]; then
       printf '%s\\n' "$FAKE_MANIFEST_AFTER"
     else
       printf '%s\\n' "$FAKE_MANIFEST"
     fi ;;
 esac
 """,
+    # The clock the backup script reads with `date -u +%s`, in seconds. `sleep` advances it
+    # instead of waiting, so the retry and quiet-moment logic runs in no time.
+    "date": """#!/bin/sh
+if [ "${2:-}" = "+%s" ]; then
+  [ -f "$STUB_DIR/clock" ] || echo "$FAKE_CLOCK_START" > "$STUB_DIR/clock"
+  cat "$STUB_DIR/clock"
+  exit 0
+fi
+for real in /usr/bin/date /bin/date; do
+  [ -x "$real" ] && exec "$real" "$@"
+done
+exit 127
+""",
+    "sleep": """#!/bin/sh
+echo "sleep $1" >> "$STUB_LOG"
+[ -f "$STUB_DIR/clock" ] || echo "$FAKE_CLOCK_START" > "$STUB_DIR/clock"
+now=$(cat "$STUB_DIR/clock")
+echo $((now + $1)) > "$STUB_DIR/clock"
+""",
     "age": """#!/bin/sh
 echo "age $*" >> "$STUB_LOG"
+[ -z "${FAKE_AGE_FAILS:-}" ] || exit 1
 decrypt=0; out=""
 while [ $# -gt 1 ]; do
   case "$1" in
@@ -75,6 +117,7 @@ fi
 """,
     "rclone": """#!/bin/sh
 echo "rclone $*" >> "$STUB_LOG"
+[ -z "${FAKE_RCLONE_FAILS:-}" ] || exit 1
 """,
     "pg_restore": """#!/bin/sh
 echo "pg_restore $*" >> "$STUB_LOG"
@@ -129,6 +172,7 @@ def stub_env(tmp_path: Path, **extra: str) -> dict[str, str]:
         STUB_LOG=str(tmp_path / "calls.log"),
         TMPDIR=str(tmp_path),
         FAKE_MANIFEST="\n".join(reversed(MANIFEST)),
+        FAKE_CLOCK_START=str(FIVE_MINUTE_MARK + 100),
     )
     env.update(extra)
     return env
@@ -258,18 +302,230 @@ def test_backup_dumps_inside_db_container_and_ships_only_encrypted_artifacts(tmp
         f"rclone copyto --immutable {backup_dir}/{name} remote:trader/{name}"
         for name in (names["encrypted_backup"], names["encrypted_manifest"])
     ]
+    # A first attempt that matches needs no retry, no wait, and no alert.
+    assert "sleep" not in calls and "backup_alert" not in calls
+    assert "retry" not in result.stderr and "attempt" not in result.stderr
+
+
+CHANGED = "\n".join(line.replace("orders=2", "orders=3") for line in MANIFEST)
+
+
+def call_lines(tmp_path: Path) -> list[str]:
+    log = tmp_path / "calls.log"
+    return log.read_text().splitlines() if log.exists() else []
+
+
+def sleeps(tmp_path: Path) -> list[str]:
+    return [line for line in call_lines(tmp_path) if line.startswith("sleep ")]
+
+
+def count_calls(tmp_path: Path, needle: str) -> int:
+    return sum(needle in line for line in call_lines(tmp_path))
+
+
+def alert_calls(tmp_path: Path) -> list[str]:
+    return [line for line in call_lines(tmp_path) if "app.backup_alert" in line]
+
+
+def test_five_minute_mark_constant_is_on_a_mark() -> None:
+    assert FIVE_MINUTE_MARK % 300 == 0
 
 
 @needs_sh
-def test_backup_fails_without_upload_when_rows_change_during_dump(tmp_path) -> None:
-    changed = "\n".join(line.replace("orders=2", "orders=3") for line in MANIFEST)
+def test_backup_retries_a_discarded_dump_and_keeps_only_the_one_that_matches(tmp_path) -> None:
+    result, backup_dir = backup(
+        tmp_path,
+        FAKE_MANIFEST_AFTER=CHANGED,
+        FAKE_CHANGING_ATTEMPTS="2",
+        FAKE_NUMBER_DUMPS="1",
+    )
 
-    result, backup_dir = backup(tmp_path, FAKE_MANIFEST_AFTER=changed)
+    assert result.returncode == 0, result.stderr
+    # Three dumps were taken and the first two were thrown away.
+    assert count_calls(tmp_path, "pg_dump") == 3
+    assert "attempt 1 of 3" in result.stderr and "attempt 2 of 3" in result.stderr
+    # Each retry waits 90 s. The second one lands past the quiet part of the bucket
+    # (100 + 90 + 90 = 280 s), so it also waits for the next quiet moment (80 s).
+    assert sleeps(tmp_path) == ["sleep 90", "sleep 90", "sleep 80"]
+    names = dict(line.split("=", 1) for line in result.stdout.splitlines())
+    assert sorted(path.name for path in backup_dir.iterdir()) == sorted(names.values())
+    # Only the third dump, whose counts matched, was encrypted and shipped.
+    assert (backup_dir / names["encrypted_backup"]).read_text() == (
+        "AGE-ENCRYPTED\nPGDMP-plain-dump-3"
+    )
+    assert count_calls(tmp_path, "rclone copyto") == 2
+    assert alert_calls(tmp_path) == []
+
+
+@needs_sh
+def test_backup_gives_up_after_the_last_attempt_keeps_nothing_and_alerts_once(tmp_path) -> None:
+    result, backup_dir = backup(tmp_path, FAKE_MANIFEST_AFTER=CHANGED)
+
+    assert result.returncode == 1
+    assert count_calls(tmp_path, "pg_dump") == 3
+    assert "row counts changed during pg_dump on all 3 attempts" in result.stderr
+    assert "nothing kept or uploaded" in result.stderr
+    calls = "\n".join(call_lines(tmp_path))
+    assert "rclone" not in calls and "age " not in calls
+    assert list(backup_dir.iterdir()) == []
+    assert sleeps(tmp_path)[:2] == ["sleep 90", "sleep 90"]
+    # One alert, sent from the app container, which holds the alert settings.
+    assert len(alert_calls(tmp_path)) == 1
+    assert alert_calls(tmp_path)[0].endswith(
+        "exec -T app python -m app.backup_alert rows_changed --attempts 3"
+    )
+    assert "backup failure alert sent" in result.stderr
+
+
+@needs_sh
+def test_backup_attempts_are_bounded_by_the_setting(tmp_path) -> None:
+    result, backup_dir = backup(tmp_path, FAKE_MANIFEST_AFTER=CHANGED, BACKUP_MAX_ATTEMPTS="1")
+
+    assert result.returncode == 1
+    assert count_calls(tmp_path, "pg_dump") == 1
+    assert sleeps(tmp_path) == []
+    assert alert_calls(tmp_path)[0].endswith("rows_changed --attempts 1")
+    assert list(backup_dir.iterdir()) == []
+
+    other = tmp_path / "five"
+    other.mkdir()
+    result, _ = backup(other, FAKE_MANIFEST_AFTER=CHANGED, BACKUP_MAX_ATTEMPTS="5")
+    assert result.returncode == 1
+    assert count_calls(other, "pg_dump") == 5
+
+
+@needs_sh
+def test_backup_exit_status_survives_an_alert_that_cannot_be_sent(tmp_path) -> None:
+    result, backup_dir = backup(tmp_path, FAKE_MANIFEST_AFTER=CHANGED, FAKE_ALERT_STATUS="3")
+
+    assert result.returncode == 1
+    assert "backup failure alert could not be delivered" in result.stderr
+    assert "backup failure alert sent" not in result.stderr
+    assert list(backup_dir.iterdir()) == []
+
+
+@needs_sh
+def test_backup_retry_realigns_after_a_slow_dump(tmp_path) -> None:
+    # The first dump starts 100 s past a mark and takes 150 s, so the retry delay ends 40 s
+    # past the next mark: 20 s short of the quiet part, which the script waits out.
+    result, _ = backup(
+        tmp_path,
+        FAKE_MANIFEST_AFTER=CHANGED,
+        FAKE_CHANGING_ATTEMPTS="1",
+        FAKE_DUMP_SECONDS="150",
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert sleeps(tmp_path) == ["sleep 90", "sleep 20"]
+
+
+@needs_sh
+@pytest.mark.parametrize(
+    ("offset", "expected"),
+    [
+        (0, ["sleep 60"]),
+        (10, ["sleep 50"]),
+        (59, ["sleep 1"]),
+        (60, []),
+        (150, []),
+        (209, []),
+        (210, ["sleep 150"]),
+        (250, ["sleep 110"]),
+        (299, ["sleep 61"]),
+    ],
+)
+def test_backup_starts_only_in_the_quiet_part_of_the_five_minute_bucket(
+    tmp_path, offset: int, expected: list[str]
+) -> None:
+    result, _ = backup(tmp_path, FAKE_CLOCK_START=str(FIVE_MINUTE_MARK + offset))
+
+    assert result.returncode == 0, result.stderr
+    assert sleeps(tmp_path) == expected
+    if expected:
+        # The wait comes before the first database call, not after it.
+        assert call_lines(tmp_path)[0] == expected[0]
+        assert "waiting" in result.stderr
+    assert len(alert_calls(tmp_path)) == 0
+
+
+@needs_sh
+def test_backup_quiet_window_can_be_turned_off_for_a_stack_that_does_not_trade(tmp_path) -> None:
+    result, _ = backup(
+        tmp_path,
+        FAKE_CLOCK_START=str(FIVE_MINUTE_MARK + 5),
+        BACKUP_QUIET_START_SECONDS="0",
+        BACKUP_QUIET_END_SECONDS="300",
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert sleeps(tmp_path) == []
+
+
+@needs_sh
+@pytest.mark.parametrize(
+    ("failure", "reason"),
+    [
+        ({"FAKE_DUMP_FAILS": "1"}, "dump_failed"),
+        ({"FAKE_AGE_FAILS": "1"}, "encrypt_failed"),
+        ({"FAKE_RCLONE_FAILS": "1"}, "upload_failed"),
+    ],
+)
+def test_backup_alerts_when_any_other_step_fails_and_does_not_retry_it(
+    tmp_path, failure: dict[str, str], reason: str
+) -> None:
+    result, _ = backup(tmp_path, **failure)
 
     assert result.returncode != 0
-    assert "row counts changed" in result.stderr
-    assert "rclone" not in (tmp_path / "calls.log").read_text()
-    assert list(backup_dir.iterdir()) == []
+    assert len(alert_calls(tmp_path)) == 1
+    assert alert_calls(tmp_path)[0].endswith(f"app.backup_alert {reason} --attempts 1")
+    assert sleeps(tmp_path) == []
+    assert count_calls(tmp_path, "pg_dump") <= 1
+    # No plaintext dump is left behind, whichever step failed.
+    leftovers = [
+        path
+        for path in (tmp_path / "backups").iterdir()
+        if path.name.endswith((".plain", ".before", ".after"))
+    ]
+    assert leftovers == []
+
+
+@needs_sh
+@pytest.mark.parametrize(
+    ("setting", "value"),
+    [
+        ("BACKUP_MAX_ATTEMPTS", "0"),
+        ("BACKUP_MAX_ATTEMPTS", "6"),
+        ("BACKUP_MAX_ATTEMPTS", "three"),
+        ("BACKUP_MAX_ATTEMPTS", "-1"),
+        ("BACKUP_MAX_ATTEMPTS", "99999999999999999999"),
+        ("BACKUP_RETRY_DELAY_SECONDS", "9"),
+        ("BACKUP_RETRY_DELAY_SECONDS", "601"),
+        ("BACKUP_QUIET_START_SECONDS", "300"),
+        ("BACKUP_QUIET_END_SECONDS", "0"),
+        ("BACKUP_QUIET_END_SECONDS", "301"),
+    ],
+)
+def test_backup_rejects_an_out_of_range_setting_before_any_dump(
+    tmp_path, setting: str, value: str
+) -> None:
+    result, backup_dir = backup(tmp_path, **{setting: value})
+
+    assert result.returncode == 2
+    assert not backup_dir.exists()
+    assert setting in result.stderr
+    calls = "\n".join(call_lines(tmp_path))
+    assert "pg_dump" not in calls and "psql" not in calls
+    assert "age " not in calls and "rclone" not in calls and "sleep" not in calls
+    assert alert_calls(tmp_path)[0].endswith("app.backup_alert settings --attempts 1")
+
+
+@needs_sh
+def test_backup_rejects_a_quiet_window_that_ends_before_it_starts(tmp_path) -> None:
+    result, _ = backup(tmp_path, BACKUP_QUIET_START_SECONDS="120", BACKUP_QUIET_END_SECONDS="120")
+
+    assert result.returncode == 2
+    assert "BACKUP_QUIET_START_SECONDS must be less than BACKUP_QUIET_END_SECONDS" in result.stderr
+    assert count_calls(tmp_path, "pg_dump") == 0
 
 
 @needs_sh
@@ -278,9 +534,35 @@ def test_backup_refuses_to_run_without_encryption_recipient(tmp_path) -> None:
 
     result = run_script("backup-postgres.sh", env)
 
-    assert result.returncode != 0
+    assert result.returncode == 2
     assert "AGE_RECIPIENT" in result.stderr
-    assert not (tmp_path / "calls.log").exists()
+    calls = "\n".join(call_lines(tmp_path))
+    assert "pg_dump" not in calls and "psql" not in calls and "rclone" not in calls
+    # A missing setting is a failed run too: it is reported rather than left silent.
+    assert len(alert_calls(tmp_path)) == 1
+    assert alert_calls(tmp_path)[0].endswith("app.backup_alert settings --attempts 1")
+
+
+@needs_sh
+def test_backup_refuses_to_run_without_a_destination(tmp_path) -> None:
+    env = stub_env(tmp_path, AGE_RECIPIENT="age1examplerecipient", BACKUP_DIR=str(tmp_path / "b"))
+
+    result = run_script("backup-postgres.sh", env)
+
+    assert result.returncode == 2
+    assert "BACKUP_REMOTE" in result.stderr
+    assert count_calls(tmp_path, "pg_dump") == 0 and count_calls(tmp_path, "rclone") == 0
+
+
+def test_backup_script_never_reads_an_alert_setting() -> None:
+    # The alert is sent from inside the app container, which already holds the settings, so
+    # the host script, its systemd unit and backup.env never carry a topic, token or address.
+    script = (ROOT / "deploy" / "backup-postgres.sh").read_text()
+    unit = (ROOT / "deploy" / "systemd" / "crypto-trader-backup.service").read_text()
+
+    assert "ALERT_" not in script and "ALERT_" not in unit
+    assert "SMTP" not in script and "NTFY" not in script.upper().replace("ALERT_NTFY", "")
+    assert "exec -T app python -m app.backup_alert" in script
 
 
 def encrypted_artifacts(tmp_path: Path, manifest: list[str]) -> tuple[Path, Path]:

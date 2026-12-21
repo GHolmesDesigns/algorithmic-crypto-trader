@@ -1266,6 +1266,33 @@ usable until `deploy/restore-verify-postgres.sh` restores it into a separate
 scratch database and verifies the migration version and durable table counts.
 Never restore a drill backup over the production database.
 
+The app keeps writing while a backup is taken, so the backup counts every table's
+rows before and after the copy and throws the copy away if they differ; it never
+keeps or uploads a copy it cannot trust. The script now tries again instead of
+waiting for the next night. Every attempt starts only between 60 and 210 seconds
+past a five-minute mark, which keeps it away from the candle close and trading
+cycle, and a discarded attempt is retried after 90 seconds, up to 3 attempts in
+all (about 12 minutes at the worst). If the backup still does not get made, or
+fails any other way (the copy, encryption, the upload, a missing or invalid backup
+setting), you get one `backup_failed` warning on the phone push and email
+destinations, saying that trading is not affected and earlier backups are
+untouched. A backup that works on the first try or on a retry sends nothing.
+
+The alert is sent from inside the app container, which already holds the alert
+settings, so no alert address or token is stored with the backup settings. It is
+a separate short-lived process, so it does not show in the dashboard's alert
+list, and it cannot be sent while the app container is down (then
+`systemctl status crypto-trader-backup.service` shows `failed`). The optional
+settings below go in `/etc/crypto-trader/backup.env`; a value outside its bounds
+stops the run before any copy is made.
+
+| Backup setting | Default | Allowed | Meaning |
+| --- | --- | --- | --- |
+| `BACKUP_MAX_ATTEMPTS` | `3` | 1 to 5 | Attempts in all. |
+| `BACKUP_RETRY_DELAY_SECONDS` | `90` | 10 to 600 | Pause after a discarded attempt. |
+| `BACKUP_QUIET_START_SECONDS` | `60` | 0 to 299 | Earliest start, in seconds past a five-minute mark. |
+| `BACKUP_QUIET_END_SECONDS` | `210` | 1 to 300 | Start before this many seconds past a mark; it must be above the start. `0` and `300` turn the wait off. |
+
 ## Troubleshooting reference
 
 | Symptom | Likely contract | Safe next step |
@@ -1285,6 +1312,7 @@ Never restore a drill backup over the production database.
 | Paper runtime is `failed` with `market history ... not trading, retrying`, and a `market_history_unavailable` alert was sent | Coinbase's recent five-minute price history had a hole or could not be read, at startup or after the live feed dropped. Nothing is traded on incomplete history; the dashboard, kill switch, and reconciliation still work. | Usually wait: the app retries every minute and starts trading by itself once the history is complete, at most about 4 hours 10 minutes after a Coinbase outage with the default `PAPER_HISTORY_BARS`. It then sends `market_history_loaded`. A restart does not help. A paused or halted kill switch stays that way until you re-arm it; to keep trading off, pause it. If it lasts longer, check that Coinbase lists every symbol in `PAPER_SYMBOLS` and read the log line's `exception` object. |
 | Paper runtime is `failed` with `exchange rules ... not trading, retrying`, and an `exchange_rules_unavailable` alert was sent | At startup, the exchange could not give a symbol's order limits, usually because it is down or in maintenance. Only with `PAPER_ORDER_QUANTITIES` set. No symbol is traded without its own limits; the dashboard and kill switch still work. | Usually wait: the app retries every minute and starts the live feed by itself once the exchange answers. It then sends `exchange_rules_loaded`, which names the kill-switch state. A full exchange outage during a start also halts trading, so expect to re-arm after reviewing. A restart does not help. |
 | Paper runtime is `failed` with `not trading, not retrying`, and a `paper_runtime_refused` alert was sent | After an exchange outage at startup, a symbol's order limits could be read but cannot be used: the exchange does not offer the symbol, or its quantity does not fit. | Correct `PAPER_SYMBOLS` or `PAPER_ORDER_QUANTITIES`, then restart. Until then a restart refuses to start. |
+| A `backup_failed` alert arrived, or `crypto-trader-backup.service` shows `failed` | The nightly backup was not made. The alert text says why: the data kept changing during all tries, the database copy or encryption failed, the upload failed, or a backup setting is missing or invalid. No inconsistent copy was kept, trading is unaffected, and earlier backups are untouched. | Ask your agent to read the backup log (`journalctl -u crypto-trader-backup.service`). A rare changed-data failure usually clears on the next night's run. Repeated ones, an upload or setting problem, or no alert at all while the unit shows `failed` (the app container may be down) need a look the same day. Do not edit the database or delete backups to clear it. |
 | Broker says unavailable but old balances remain visible | Last-known values are retained only for diagnosis. | Do not treat them as current; pause or halt as risk requires. |
 | Reconciliation interval is rejected | Value is non-numeric, zero/negative, or above 3600 seconds. | Set a valid bounded interval. |
 | Kill switch halts after reading a flag | Flag was `halted`, invalid, or unreadable. | Fix the external flag source, investigate, then manually re-arm. |

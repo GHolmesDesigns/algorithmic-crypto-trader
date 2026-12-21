@@ -73,6 +73,11 @@ Each phase prints `CHECK <name>: PASS|FAIL …` lines and a final `RESULT`, and
 exits non-zero on any failure. The drill:
 
 - refuses to run in `live` mode or with trade-capable credentials;
+- starts the `backup` phase's backup only in the quiet part of a five-minute bucket, so
+  it can wait up to 150 seconds before the first dump and may retry a dump the app
+  wrote into (see the [retry settings](phase-1.8-deployment-backups-restore.md#retries-and-the-failure-alert)).
+  A retry prints `row counts changed during pg_dump (attempt N of 3)` and still
+  ends in `RESULT backup: PASS` when a later attempt matches;
 - reads operator tokens only inside the app container;
 - pauses trading as a marker and checks that the pause survives the app restart
   and the reboot (a system that is already halted stays halted, and the drill
