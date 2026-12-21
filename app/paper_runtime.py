@@ -14,6 +14,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import ClassVar, Protocol
 
+import httpx
 from api.alerts import Alert
 from api.operator import OperatorState
 from api.system_events import DISCONNECT_EVENT, GAP_FILL_EVENT, SystemEventJournal
@@ -27,11 +28,12 @@ from core.disconnect import DisconnectReason
 from core.guards import StartupGuardError
 from core.models import Candle, MarketState, Quote, TradingMode, utc_now
 from core.reconnect import ReconnectSettings
-from data.backfill import HistoricalCandleBackfiller
+from core.resilience import CircuitOpen, RateLimitExceeded
+from data.backfill import HistoricalCandleBackfiller, MissingCandles
 from data.coinbase import GRANULARITY_SECONDS, CoinbaseRESTClient
 from data.storage import CandleStore, SqlAlchemyCandleStore
 from data.stream import WEBSOCKET_CANDLE_INTERVAL, CoinbaseWebSocketIngestor
-from data.validation import MarketDataValidator
+from data.validation import MarketDataValidationError, MarketDataValidator
 from db.session import create_database_engine, create_session_factory
 from execution.audit import SqlAlchemyAuditStore
 from risk.engine import ExchangeConstraints, RiskLimits
@@ -42,9 +44,17 @@ from app.trading import BrokerRiskInputs, CycleOutcome, CycleStatus, TradingCycl
 logger = logging.getLogger(__name__)
 
 INTERVAL = timedelta(seconds=GRANULARITY_SECONDS[WEBSOCKET_CANDLE_INTERVAL])
-# How long to wait between attempts to load what trading needs after one failed at startup.
+# How long to wait between attempts to load what trading needs after one failed.
 STARTUP_RETRY_SECONDS = 60.0
 _SYMBOL = re.compile(r"^[A-Z0-9]+-USD$")
+# A gap fill that fails this way is an outage: the bars are missing or Coinbase cannot be reached.
+_OUTAGE_ERRORS = (
+    MissingCandles,
+    MarketDataValidationError,
+    httpx.TransportError,
+    CircuitOpen,
+    RateLimitExceeded,
+)
 
 
 def parse_paper_symbols(environ: Mapping[str, str]) -> tuple[str, ...]:
@@ -63,11 +73,12 @@ def parse_paper_symbols(environ: Mapping[str, str]) -> tuple[str, ...]:
 
 
 class StartupInputUnavailable(RuntimeError):
-    """Something trading needs could not be loaded at startup, and a retry may succeed.
+    """Something trading needs could not be loaded, and a retry may succeed.
 
-    The app then runs without trading and keeps retrying. What a retry cannot clear is a
-    ``StartupGuardError`` instead. ``condition`` names the critical alert sent while it lasts,
-    and ``loaded_condition`` the notice sent once the live feed has started.
+    Raised at startup, and for market history also after the live feed has dropped. The app then
+    runs without trading and keeps retrying. What a retry cannot clear is a ``StartupGuardError``
+    instead. ``condition`` names the critical alert sent while it lasts, and ``loaded_condition``
+    the notice sent once the live feed has started.
     """
 
     waiting_for: ClassVar[str]
@@ -88,10 +99,11 @@ class MarketHistoryUnavailable(StartupInputUnavailable):
     loaded_condition = "market_history_loaded"
     loaded_message = "Price history is complete again"
 
-    def __init__(self, symbol: str) -> None:
+    def __init__(self, symbol: str, *, after_disconnect: bool = False) -> None:
+        when = "after the live feed dropped" if after_disconnect else "at startup"
         super().__init__(
             f"market history for {symbol} is incomplete or unavailable",
-            alert=f"Price history for {symbol} is incomplete or could not be loaded at startup",
+            alert=f"Price history for {symbol} is incomplete or could not be loaded {when}",
         )
 
 
@@ -275,7 +287,7 @@ class PaperRuntime:
             await self._load()
         except StartupInputUnavailable as exc:
             self._record_unavailable(exc)
-            self.task = asyncio.create_task(self._run_once_loaded(exc), name="paper-market-data")
+            self.task = asyncio.create_task(self._run(exc), name="paper-market-data")
             return
         self._record_feed_starting()
         self.task = asyncio.create_task(self._run(), name="paper-market-data")
@@ -306,13 +318,18 @@ class PaperRuntime:
                 raise MarketHistoryUnavailable(symbol) from exc
             self.ingestor.last_candle_at[symbol] = latest
 
-    async def _run_once_loaded(self, failure: StartupInputUnavailable) -> None:
-        """Retry until every symbol's rules and history are loaded, then run the feed.
+    async def _wait_until_loaded(
+        self, failure: StartupInputUnavailable
+    ) -> StartupInputUnavailable | None:
+        """Retry until every symbol's rules and history load; ``None`` if trading is refused.
 
-        The kill switch is neither tripped nor re-armed here: one that was already paused or
-        halted still blocks every order once the feed runs.
+        Returns the last failure, which names the notice to send. The kill switch is neither
+        tripped nor re-armed here: one that was already paused or halted still blocks every order
+        once the feed runs.
         """
 
+        # A second outage in one run must send its own notice once it is over.
+        self._clear_alert(failure.loaded_condition)
         while True:
             # Sent once; repeated only when the alert path itself failed.
             await self._alert_once(
@@ -327,14 +344,13 @@ class PaperRuntime:
                 failure = exc
             except StartupGuardError as exc:
                 await self._refuse(exc)
-                return
+                return None
             else:
                 break
         self._clear_alert(failure.condition)
         self._record_feed_starting()
         logger.info("%s loaded after retrying; starting the live feed", failure.waiting_for)
-        # Delivering the notice can be slow, so it must not hold up the feed.
-        await asyncio.gather(self._run(), self._announce_loaded(failure))
+        return failure
 
     async def _announce_loaded(self, failure: StartupInputUnavailable) -> None:
         await self._alert_once(
@@ -370,24 +386,47 @@ class PaperRuntime:
             "primary", status="starting", detail="live feed connected task started"
         )
 
-    async def _run(self) -> None:
-        try:
-            await self.ingestor.run(self.stop_event)
-            if not self.stop_event.is_set():
-                raise RuntimeError("market-data stream stopped unexpectedly")
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logger.exception("paper market-data runtime stopped")
-            self.operator.kill_switch.trip("paper market-data runtime stopped")
-            self.operator.heartbeat(
-                "primary", status="unhealthy", detail="market-data task stopped"
-            )
-            self.operator.set_runtime("failed", "market-data task stopped; trading halted")
-            await self._alert_once(
-                "market_data_stopped",
-                "Live market data stopped unexpectedly; trading was halted",
-            )
+    async def _run(self, unavailable: StartupInputUnavailable | None = None) -> None:
+        """Run the live feed, first waiting for whatever trading still lacks.
+
+        A feed that drops and cannot load the bars it missed goes back to waiting, so trading
+        resumes once the history is complete again (#214). Anything else that ends the feed
+        halts trading.
+        """
+
+        while True:
+            loaded = None
+            if unavailable is not None:
+                loaded = await self._wait_until_loaded(unavailable)
+                if loaded is None:
+                    return
+            try:
+                if loaded is None:
+                    await self._run_feed()
+                else:
+                    # Delivering the notice can be slow, so it must not hold up the feed.
+                    await asyncio.gather(self._run_feed(), self._announce_loaded(loaded))
+                return
+            except MarketHistoryUnavailable as exc:
+                self._record_unavailable(exc)
+                unavailable = exc
+            except Exception:
+                logger.exception("paper market-data runtime stopped")
+                self.operator.kill_switch.trip("paper market-data runtime stopped")
+                self.operator.heartbeat(
+                    "primary", status="unhealthy", detail="market-data task stopped"
+                )
+                self.operator.set_runtime("failed", "market-data task stopped; trading halted")
+                await self._alert_once(
+                    "market_data_stopped",
+                    "Live market data stopped unexpectedly; trading was halted",
+                )
+                return
+
+    async def _run_feed(self) -> None:
+        await self.ingestor.run(self.stop_event)
+        if not self.stop_event.is_set():
+            raise RuntimeError("market-data stream stopped unexpectedly")
 
     async def stop(self) -> None:
         self.stop_event.set()
@@ -486,7 +525,13 @@ class PaperRuntime:
                 now=end,
             )
         if start < end:
-            await self.backfiller.run(symbol, start, end, granularity=WEBSOCKET_CANDLE_INTERVAL)
+            try:
+                await self.backfiller.run(symbol, start, end, granularity=WEBSOCKET_CANDLE_INTERVAL)
+            except Exception as exc:
+                if not _is_outage(exc):
+                    raise
+                # The stream cannot go on past bars it does not have; `_run` waits for them.
+                raise MarketHistoryUnavailable(symbol, after_disconnect=True) from exc
 
     async def on_candle(self, candle: Candle) -> None:
         # A closed live candle arrives only on a connection that has stayed up.
@@ -766,6 +811,15 @@ def _quantity_fits(constraints: ExchangeConstraints, quantity: Decimal) -> bool:
         quantity >= constraints.min_quantity
         and (quantity - constraints.min_quantity) % constraints.quantity_increment == 0
     )
+
+
+def _is_outage(failure: Exception) -> bool:
+    """Whether waiting may bring the bars. A bad request, reply, or save is not an outage."""
+
+    if isinstance(failure, httpx.HTTPStatusError):
+        status = failure.response.status_code
+        return status >= 500 or status in (408, 429)
+    return isinstance(failure, _OUTAGE_ERRORS)
 
 
 def _bucket_start(moment: datetime) -> datetime:
