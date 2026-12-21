@@ -109,14 +109,20 @@ counts with it, one line at a time:
 
 | Rule | Lines | Passes when |
 | --- | --- | --- |
-| Exact | `alembic_version`, `signals`, `risk_decisions`, `orders`, `fills`, `audit_notes`, `discrepancies`, and `system_events` (every event except `restart` and `heartbeat`) | the count is the same as the baseline |
-| Grow only | `portfolio_snapshots`, `positions_snapshot`, `balances_snapshot`, `equity_curve`, `restart_events`, `heartbeat_events` | the count is the same or higher |
+| Exact | `alembic_version`, `orders`, `fills`, `audit_notes`, `discrepancies`, and `system_events` (every event except `restart` and `heartbeat`) | the count is the same as the baseline |
+| Grow only | `signals`, `risk_decisions`, `portfolio_snapshots`, `positions_snapshot`, `balances_snapshot`, `equity_curve`, `restart_events`, `heartbeat_events` | the count is the same or higher |
 | Retention | `market_candles` | any count, except zero when the baseline was above zero |
 
 - The reconciler saves broker snapshots about every five minutes, and the
   heartbeat is saved once an hour after each start, so a drill on a live app
   sees those tables grow, and a reboot that waits for the owner's yes can see
   heartbeats land in between.
+- The trading loop runs a cycle at every five-minute candle close, even while
+  the kill switch is paused, and each cycle records a signal and a risk decision
+  per coin (a refusal while paused). A drill that crosses a candle close sees
+  `signals` and `risk_decisions` rise, which is not a failure (2026-12-21: both
+  rose by 2). `orders` and `fills` stay exact, so an order placed while paused
+  still fails the drill.
 - The watch feed deletes candles older than its 30-day retention at its first
   cycle after every start and hourly after that, so `market_candles` can fall
   by a few rows (16 on 2026-12-21) as well as rise.
