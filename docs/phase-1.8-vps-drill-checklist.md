@@ -83,7 +83,8 @@ exits non-zero on any failure. The drill:
   and the reboot (a system that is already halted stays halted, and the drill
   checks that the halt survives instead);
 - compares the migration version and every state table's row count across the
-  app restart and the reboot;
+  app restart and the reboot, by what each table is (see
+  [Row counts on a live app](#row-counts-on-a-live-app));
 - restores the original kill-switch state only if every check passed. The
   restore goes through the administrator re-arm review: the drill confirms the
   seven checklist items and records a dated reason saying it lifted its own
@@ -98,6 +99,36 @@ workflow downloads the newest backup, restores it into a throwaway database,
 and prints `restore_verified=1` when the migration version and row counts match
 the backup's manifest. It also runs every Monday and fails if the newest backup
 is more than 36 hours old.
+
+## Row counts on a live app
+
+The running app keeps writing to some tables on its own, so the drill does not
+ask for equal counts everywhere. `before-reboot` takes a baseline just before the
+app restart, and `CHECK app-restart-rows` and `CHECK reboot-rows` compare later
+counts with it, one line at a time:
+
+| Rule | Lines | Passes when |
+| --- | --- | --- |
+| Exact | `alembic_version`, `signals`, `risk_decisions`, `orders`, `fills`, `audit_notes`, `discrepancies`, and `system_events` (every event except `restart` and `heartbeat`) | the count is the same as the baseline |
+| Grow only | `portfolio_snapshots`, `positions_snapshot`, `balances_snapshot`, `equity_curve`, `restart_events`, `heartbeat_events` | the count is the same or higher |
+| Retention | `market_candles` | any count, except zero when the baseline was above zero |
+
+- The reconciler saves broker snapshots about every five minutes, and the
+  heartbeat is saved once an hour after each start, so a drill on a live app
+  sees those tables grow, and a reboot that waits for the owner's yes can see
+  heartbeats land in between.
+- The watch feed deletes candles older than its 30-day retention at its first
+  cycle after every start and hourly after that, so `market_candles` can fall
+  by a few rows (16 on 2026-12-21) as well as rise.
+- Anything else counts as exact: a line the drill does not know, a line missing
+  from one file, an empty file, or a count that is not a whole number fails.
+- A failing check names each line that broke its rule, for example
+  `CHECK reboot-rows: FAIL orders 2->1;fills 4->5`, and the kill switch stays
+  paused. Other events that happen to overlap a drill, such as a feed
+  `disconnect`, also fail it on purpose; look at the event, then run the drill
+  again.
+- The `INFO row counts:` block printed after the reboot lists every count,
+  including `heartbeat_events`.
 
 ## Restart rehearsal
 

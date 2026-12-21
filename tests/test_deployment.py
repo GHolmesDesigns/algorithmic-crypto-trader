@@ -3,6 +3,7 @@ import io
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import urllib.request
@@ -13,6 +14,12 @@ import httpx
 import pytest
 import yaml
 from api.controls import REARM_CHECKLIST
+from api.system_events import (
+    DISCONNECT_EVENT,
+    GAP_FILL_EVENT,
+    HEARTBEAT_EVENT,
+    RESTART_EVENT,
+)
 from core.models import KillSwitchState
 
 from tests.operator_support import journaled_app
@@ -37,6 +44,9 @@ MANIFEST = [
     "equity_curve=1",
     "discrepancies=0",
 ]
+
+# The drill also counts restart and heartbeat events apart from the other system events.
+DRILL_COUNTS = [*MANIFEST, "restart_events=0", "heartbeat_events=0"]
 
 # A moment that is exactly on a five-minute mark; the backup script's clock starts 100 s past it,
 # inside the quiet part of the bucket.
@@ -759,7 +769,16 @@ case "$1" in
   ps) echo container-id ;;
   logs) echo '{"message": "startup recovery no_broker: clean (kill switch running)"}' ;;
   exec)
-    if [ "$3" = db ]; then cat "$STUB_DIR/counts.txt"; exit 0; fi
+    if [ "$3" = db ]; then
+      # Each count the drill takes is the next numbered call; counts.N.txt answers call N and
+      # counts.txt answers every other call, so a test can change the rows between two counts.
+      call=$(cat "$STUB_DIR/counts-calls" 2>/dev/null || echo 0)
+      call=$((call + 1))
+      echo "$call" > "$STUB_DIR/counts-calls"
+      if [ -f "$STUB_DIR/counts.$call.txt" ]; then cat "$STUB_DIR/counts.$call.txt"
+      else cat "$STUB_DIR/counts.txt"; fi
+      exit 0
+    fi
     case "$7 $8" in
       "GET /operator/kill-switch") cat "$state_file" ;;
       "POST /operator/pause")
@@ -793,7 +812,9 @@ def drill_env(
         f"TRADING_MODE={mode}\nCREDENTIAL_SCOPE={scope}\nOPERATOR_TOKEN=never-printed\n",
         encoding="utf-8",
     )
-    (tmp_path / "counts.txt").write_text("\n".join(MANIFEST) + "\n", encoding="utf-8")
+    (tmp_path / "counts.txt").write_text(
+        "\n".join(DRILL_COUNTS) + "\n", encoding="utf-8", newline="\n"
+    )
     env = dict(os.environ)
     env.update(
         PATH=f"{bin_dir}{os.pathsep}{env['PATH']}",
@@ -915,22 +936,332 @@ def test_drill_fails_and_stays_paused_when_rows_change_across_reboot(tmp_path) -
     assert not (tmp_path / "rearm-role").exists()
 
 
-@needs_sh
-def test_drill_ignores_restart_events_but_not_other_system_events(tmp_path) -> None:
+def write_counts(path: Path, **changes: str) -> Path:
+    """Write the drill's counts file with some lines changed; a value of "" drops the line."""
+    lines = []
+    seen = set()
+    for line in DRILL_COUNTS:
+        name = line.split("=", 1)[0]
+        seen.add(name)
+        value = changes.get(name, line.split("=", 1)[1])
+        if value != "":
+            lines.append(f"{name}={value}")
+    lines.extend(f"{name}={value}" for name, value in changes.items() if name not in seen)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+    return path
+
+
+def drill_after_reboot(tmp_path: Path, baseline: dict[str, str], later: dict[str, str]):
+    """Run before-reboot on the baseline counts, then after-reboot on the later ones."""
+    tmp_path.mkdir(parents=True, exist_ok=True)
     env = drill_env(tmp_path)
-    counts = tmp_path / "counts.txt"
-    counts.write_text(counts.read_text() + "restart_events=1\n", encoding="utf-8")
+    write_counts(tmp_path / "counts.txt", **baseline)
+    before = run_script("drill.sh", env, "before-reboot")
+    assert before.returncode == 0, before.stdout + before.stderr
+    write_counts(tmp_path / "counts.txt", **later)
+    return run_script("drill.sh", env, "after-reboot")
+
+
+def assert_paused_after_a_row_failure(tmp_path: Path, after, detail: str) -> None:
+    assert after.returncode != 0, after.stdout
+    assert f"CHECK reboot-rows: FAIL {detail}" in after.stdout, after.stdout
+    assert "RESULT after-reboot: FAIL (1 failed checks)" in after.stdout
+    assert "INFO kill switch left paused" in after.stdout
+    assert not (tmp_path / "rearm-role").exists()
+    assert (tmp_path / "kill-switch").read_text().strip() == "paused"
+
+
+@needs_sh
+def test_drill_passes_the_drift_a_live_app_makes_and_rearms(tmp_path) -> None:
+    # The 2026-12-21 diff on the paper VPS: the app saved broker snapshots on its own schedule
+    # and the watch feed pruned old candles at its first cycle after each start.
+    env = drill_env(tmp_path)
+    write_counts(
+        tmp_path / "counts.txt",
+        market_candles="8640",
+        portfolio_snapshots="40",
+        positions_snapshot="80",
+        balances_snapshot="120",
+        equity_curve="9",
+        restart_events="30",
+    )
+    write_counts(
+        tmp_path / "counts.2.txt",
+        market_candles="8624",
+        portfolio_snapshots="41",
+        positions_snapshot="82",
+        balances_snapshot="123",
+        equity_curve="9",
+        restart_events="31",
+    )
+
+    before = run_script("drill.sh", env, "before-reboot")
+
+    assert before.returncode == 0, before.stdout + before.stderr
+    assert "CHECK app-restart-rows: PASS row counts unchanged" in before.stdout
+    assert "RESULT before-reboot: PASS" in before.stdout
+
+    write_counts(
+        tmp_path / "counts.3.txt",
+        market_candles="8610",
+        portfolio_snapshots="42",
+        positions_snapshot="84",
+        balances_snapshot="126",
+        equity_curve="10",
+        restart_events="32",
+        heartbeat_events="2",
+    )
+    after = run_script("drill.sh", env, "after-reboot")
+
+    assert after.returncode == 0, after.stdout + after.stderr
+    assert "CHECK reboot-rows: PASS row counts unchanged" in after.stdout
+    assert "CHECK rearm: PASS state=running" in after.stdout
+    assert "INFO kill switch left running (was running before the drill)" in after.stdout
+    assert "INFO   portfolio_snapshots=42" in after.stdout
+    assert "INFO   heartbeat_events=2" in after.stdout
+    assert (tmp_path / "rearm-role").read_text().strip() == "admin"
+
+
+@needs_sh
+def test_drill_names_what_changed_when_the_app_restart_changes_a_protected_count(tmp_path) -> None:
+    env = drill_env(tmp_path)
+    write_counts(tmp_path / "counts.2.txt", orders="3", portfolio_snapshots="9")
+
+    before = run_script("drill.sh", env, "before-reboot")
+
+    assert before.returncode != 0
+    assert "CHECK app-restart-rows: FAIL orders 2->3" in before.stdout
+    rows_line = next(line for line in before.stdout.splitlines() if "app-restart-rows" in line)
+    assert "portfolio_snapshots" not in rows_line
+    assert "RESULT before-reboot: FAIL (1 failed checks)" in before.stdout
+
+
+PROTECTED_COUNTS = {
+    "signals": 3,
+    "risk_decisions": 3,
+    "orders": 2,
+    "fills": 4,
+    "discrepancies": 1,
+    "audit_notes": 2,
+    "system_events": 2,
+}
+
+
+@needs_sh
+@pytest.mark.parametrize(
+    ("name", "step"), [(name, step) for name in PROTECTED_COUNTS for step in (1, -1)]
+)
+def test_drill_fails_when_a_decision_or_audit_count_moves_either_way(tmp_path, name, step) -> None:
+    baseline = {key: str(value) for key, value in PROTECTED_COUNTS.items()}
+    moved = PROTECTED_COUNTS[name] + step
+
+    after = drill_after_reboot(tmp_path, baseline, {**baseline, name: str(moved)})
+
+    assert_paused_after_a_row_failure(tmp_path, after, f"{name} {PROTECTED_COUNTS[name]}->{moved}")
+
+
+@needs_sh
+@pytest.mark.parametrize(
+    "name",
+    [
+        "portfolio_snapshots",
+        "positions_snapshot",
+        "balances_snapshot",
+        "equity_curve",
+        "restart_events",
+        "heartbeat_events",
+    ],
+)
+def test_drill_fails_when_a_table_that_may_only_grow_loses_rows(tmp_path, name) -> None:
+    after = drill_after_reboot(tmp_path, {name: "5"}, {name: "4"})
+
+    assert_paused_after_a_row_failure(tmp_path, after, f"{name} 5->4")
+
+
+@needs_sh
+@pytest.mark.parametrize(
+    "name",
+    [
+        "portfolio_snapshots",
+        "positions_snapshot",
+        "balances_snapshot",
+        "equity_curve",
+        "restart_events",
+        "heartbeat_events",
+        "market_candles",
+    ],
+)
+def test_drill_lets_a_table_the_app_writes_on_its_own_grow(tmp_path, name) -> None:
+    after = drill_after_reboot(tmp_path, {name: "5"}, {name: "50"})
+
+    assert after.returncode == 0, after.stdout
+    assert "CHECK reboot-rows: PASS row counts unchanged" in after.stdout
+    assert "CHECK rearm: PASS state=running" in after.stdout
+
+
+@needs_sh
+def test_drill_lets_heartbeats_land_while_waiting_for_the_owners_yes(tmp_path) -> None:
+    # The heartbeat is saved once an hour after each start, so a long wait before the reboot
+    # adds rows; any other new system event in the same window still fails.
+    quiet = drill_after_reboot(tmp_path / "quiet", {}, {"heartbeat_events": "3"})
+    assert quiet.returncode == 0, quiet.stdout
+    assert "CHECK reboot-rows: PASS row counts unchanged" in quiet.stdout
+
+    noisy = drill_after_reboot(
+        tmp_path / "noisy", {}, {"heartbeat_events": "3", "system_events": "1"}
+    )
+    assert_paused_after_a_row_failure(tmp_path / "noisy", noisy, "system_events 0->1")
+
+
+@needs_sh
+def test_drill_lets_restarts_add_rows_but_not_other_system_events(tmp_path) -> None:
+    env = drill_env(tmp_path)
     assert run_script("drill.sh", env, "before-reboot").returncode == 0
     # A restart records one `restart` system event; the drill must not count it as drift.
-    counts.write_text(counts.read_text().replace("restart_events=1", "restart_events=3"))
+    write_counts(tmp_path / "counts.txt", restart_events="3")
     quiet = run_script("drill.sh", env, "after-reboot")
     assert "CHECK reboot-rows: PASS row counts unchanged" in quiet.stdout
     # Any other new system event still fails.
-    counts.write_text(counts.read_text().replace("system_events=0", "system_events=1"))
+    write_counts(tmp_path / "counts.txt", restart_events="3", system_events="1")
     noisy = run_script("drill.sh", env, "after-reboot")
-    assert "CHECK reboot-rows: FAIL" in noisy.stdout
+    assert "CHECK reboot-rows: FAIL system_events 0->1" in noisy.stdout
+
+
+@needs_sh
+def test_drill_fails_when_the_migration_version_changes(tmp_path) -> None:
+    after = drill_after_reboot(tmp_path, {}, {"alembic_version": "0006_something_else"})
+
+    assert_paused_after_a_row_failure(
+        tmp_path, after, "alembic_version 0005_risk_decisions->0006_something_else"
+    )
+
+
+@needs_sh
+def test_drill_lists_every_count_that_broke_its_rule(tmp_path) -> None:
+    after = drill_after_reboot(
+        tmp_path,
+        {"portfolio_snapshots": "5"},
+        {"orders": "1", "fills": "9", "portfolio_snapshots": "4", "market_candles": "500"},
+    )
+
+    assert_paused_after_a_row_failure(
+        tmp_path, after, "fills 4->9;orders 2->1;portfolio_snapshots 5->4"
+    )
+
+
+@needs_sh
+def test_drill_fails_when_the_candle_table_that_held_candles_is_emptied(tmp_path) -> None:
+    after = drill_after_reboot(tmp_path, {"market_candles": "500"}, {"market_candles": "0"})
+
+    assert_paused_after_a_row_failure(tmp_path, after, "market_candles 500->0")
+
+
+@needs_sh
+def test_drill_lets_the_candle_table_shrink_to_what_the_retention_keeps(tmp_path) -> None:
+    after = drill_after_reboot(tmp_path, {"market_candles": "500"}, {"market_candles": "484"})
+
+    assert after.returncode == 0, after.stdout
+    assert "CHECK reboot-rows: PASS row counts unchanged" in after.stdout
+
+
+@needs_sh
+@pytest.mark.parametrize(
+    ("later", "detail"),
+    [
+        ({"orders": ""}, "orders 2->missing"),
+        ({"portfolio_snapshots": ""}, "portfolio_snapshots 1->missing"),
+        ({"market_candles": ""}, "market_candles 0->missing"),
+        ({"new_table": "1"}, "new_table missing->1"),
+        ({"portfolio_snapshots": "many"}, "portfolio_snapshots 1->many"),
+        ({"market_candles": "many"}, "market_candles 0->many"),
+    ],
+)
+def test_drill_fails_closed_on_a_count_it_cannot_read_or_does_not_know(
+    tmp_path, later, detail
+) -> None:
+    after = drill_after_reboot(tmp_path, {}, later)
+
+    assert_paused_after_a_row_failure(tmp_path, after, detail)
+
+
+@needs_sh
+def test_drill_compares_a_count_it_does_not_know_exactly(tmp_path) -> None:
+    same = drill_after_reboot(tmp_path / "same", {"new_table": "4"}, {"new_table": "4"})
+    assert same.returncode == 0, same.stdout
+
+    more = drill_after_reboot(tmp_path / "more", {"new_table": "4"}, {"new_table": "5"})
+    assert_paused_after_a_row_failure(tmp_path / "more", more, "new_table 4->5")
+
+
+@needs_sh
+def test_drill_fails_when_the_later_counts_are_empty(tmp_path) -> None:
+    env = drill_env(tmp_path)
+    assert run_script("drill.sh", env, "before-reboot").returncode == 0
+    (tmp_path / "counts.txt").write_text("", encoding="utf-8")
+
+    after = run_script("drill.sh", env, "after-reboot")
+
+    assert after.returncode != 0
+    assert "CHECK reboot-rows: FAIL" in after.stdout
+    assert "CHECK reboot-rows: FAIL counts unreadable" in after.stdout
+    assert not (tmp_path / "rearm-role").exists()
+
+
+def test_drill_counts_sql_keeps_restart_and_heartbeat_events_apart(tmp_path) -> None:
     script = (ROOT / "deploy" / "drill.sh").read_text()
-    assert "event_type <> 'restart'" in script and "restart_events=" in script
+    sql = script.split("<<'SQL'", 1)[1].split("\n", 1)[1].split("\nSQL\n", 1)[0]
+    # Same names as `api.system_events`, so the drill and the app cannot drift apart.
+    assert f"'{RESTART_EVENT}'" in sql and f"'{HEARTBEAT_EVENT}'" in sql
+
+    database = sqlite3.connect(":memory:")
+    for table in (
+        "signals",
+        "risk_decisions",
+        "orders",
+        "fills",
+        "audit_notes",
+        "market_candles",
+        "portfolio_snapshots",
+        "positions_snapshot",
+        "balances_snapshot",
+        "equity_curve",
+        "discrepancies",
+    ):
+        database.execute(f"CREATE TABLE {table} (id INTEGER)")
+    database.execute("CREATE TABLE alembic_version (version_num TEXT)")
+    database.execute("INSERT INTO alembic_version VALUES ('0099_head')")
+    database.execute("CREATE TABLE system_events (event_type TEXT)")
+    events = [RESTART_EVENT] * 3 + [HEARTBEAT_EVENT] * 5
+    events += [DISCONNECT_EVENT, GAP_FILL_EVENT, "kill_switch_transition"]
+    database.executemany("INSERT INTO system_events VALUES (?)", [(event,) for event in events])
+    database.execute("INSERT INTO orders VALUES (1)")
+
+    lines = [row[0] for row in database.execute(sql.rstrip(";"))]
+    counted = dict(line.split("=", 1) for line in lines)
+
+    assert len(lines) == len(counted)
+    assert counted["system_events"] == "3"
+    assert counted["restart_events"] == "3"
+    assert counted["heartbeat_events"] == "5"
+    assert counted["orders"] == "1"
+    assert counted["alembic_version"] == "0099_head"
+    assert set(counted) == {
+        "alembic_version",
+        "signals",
+        "risk_decisions",
+        "orders",
+        "fills",
+        "system_events",
+        "restart_events",
+        "heartbeat_events",
+        "audit_notes",
+        "market_candles",
+        "portfolio_snapshots",
+        "positions_snapshot",
+        "balances_snapshot",
+        "equity_curve",
+        "discrepancies",
+    }
 
 
 @needs_sh

@@ -6,6 +6,7 @@
 #
 #   drill.sh deploy <commit-sha>   check out, rebuild, wait for health
 #   drill.sh before-reboot         pause marker (a halt stays halted), row-count baseline, app restart check
+#                                  (row counts are compared by table: see the comment above row_drift)
 #   systemctl reboot               (only with owner approval for the window)
 #   drill.sh after-reboot          post-reboot checks, restore the original kill-switch state
 #   drill.sh backup                install the nightly backup and run it once
@@ -109,13 +110,9 @@ rearm_after_drill() {
 }
 
 # Cover every table backup-postgres.sh backs up. Every process start records one
-# `restart` system event (#76), so a restart legitimately adds that row. They are
-# counted apart (restart_events, printed but never compared) and system_events
-# counts every other event, so any other new row still fails the drill.
-same_rows() {
-  [ "$(grep -v '^restart_events=' "$1")" = "$(grep -v '^restart_events=' "$2")" ]
-}
-
+# `restart` system event (#76) and the app saves one `heartbeat` an hour (app/heartbeat.py),
+# so those two are counted apart (restart_events, heartbeat_events) and system_events counts
+# every other event, so any other new row still fails the drill.
 counts() {
   compose exec -T db sh -c \
     'psql --username="$POSTGRES_USER" --dbname="$POSTGRES_DB" --no-psqlrc --tuples-only --no-align --set=ON_ERROR_STOP=1' <<'SQL' | LC_ALL=C sort
@@ -124,8 +121,9 @@ UNION ALL SELECT 'signals=' || count(*) FROM signals
 UNION ALL SELECT 'risk_decisions=' || count(*) FROM risk_decisions
 UNION ALL SELECT 'orders=' || count(*) FROM orders
 UNION ALL SELECT 'fills=' || count(*) FROM fills
-UNION ALL SELECT 'system_events=' || count(*) FROM system_events WHERE event_type <> 'restart'
+UNION ALL SELECT 'system_events=' || count(*) FROM system_events WHERE event_type NOT IN ('restart', 'heartbeat')
 UNION ALL SELECT 'restart_events=' || count(*) FROM system_events WHERE event_type = 'restart'
+UNION ALL SELECT 'heartbeat_events=' || count(*) FROM system_events WHERE event_type = 'heartbeat'
 UNION ALL SELECT 'audit_notes=' || count(*) FROM audit_notes
 UNION ALL SELECT 'market_candles=' || count(*) FROM market_candles
 UNION ALL SELECT 'portfolio_snapshots=' || count(*) FROM portfolio_snapshots
@@ -134,6 +132,71 @@ UNION ALL SELECT 'balances_snapshot=' || count(*) FROM balances_snapshot
 UNION ALL SELECT 'equity_curve=' || count(*) FROM equity_curve
 UNION ALL SELECT 'discrepancies=' || count(*) FROM discrepancies;
 SQL
+}
+
+# A live paper app keeps writing to some tables on its own, so equal counts everywhere is the
+# wrong test: on 2026-12-21 a clean drill failed on snapshot rows and the candle prune and left
+# the kill switch paused. Each line gets the rule for what it is, and a line nobody has ruled
+# on is exact, so a table added to `counts` later is strict until someone decides otherwise.
+#   grow     rows the app appends on its own clock (broker snapshots, the equity curve, restart
+#            and heartbeat events): the count may rise, never fall
+#   candles  the watch feed's retention-managed cache: any count, except emptied
+#   exact    everything else: the migration version, signals, risk decisions, orders, fills,
+#            audit notes, discrepancies, and every system event except restart and heartbeat
+count_rule() {
+  case $1 in
+    portfolio_snapshots | positions_snapshot | balances_snapshot | equity_curve | restart_events | heartbeat_events) echo grow ;;
+    market_candles) echo candles ;;
+    *) echo exact ;;
+  esac
+}
+
+# count_of FILE NAME prints NAME's value from a counts file, or nothing when the line is absent.
+count_of() {
+  sed -n "s/^$2=//p" "$1" | head -n 1
+}
+
+is_count() {
+  case $1 in '' | *[!0-9]*) return 1 ;; esac
+}
+
+# rule_allows RULE BEFORE AFTER succeeds when the later value is allowed by the rule.
+rule_allows() {
+  case $1 in
+    exact) [ -n "$2" ] && [ "$2" = "$3" ] ;;
+    grow) is_count "$2" && is_count "$3" && [ "$3" -ge "$2" ] ;;
+    candles) is_count "$2" && is_count "$3" && { [ "$3" -gt 0 ] || [ "$2" -eq 0 ]; } ;;
+    *) return 1 ;;
+  esac
+}
+
+# row_drift BEFORE-FILE AFTER-FILE prints one `name before->after` line for each count that broke
+# its rule, in name order, and nothing when none did. A line present in only one file, or an
+# empty file, counts as broken. It always succeeds, so the caller reads the output.
+row_drift() {
+  if [ ! -s "$1" ] || [ ! -s "$2" ]; then
+    echo "counts unreadable"
+    return 0
+  fi
+  { cut -d= -f1 "$1"; cut -d= -f1 "$2"; } | LC_ALL=C sort -u | while IFS= read -r name; do
+    [ -n "$name" ] || continue
+    before=$(count_of "$1" "$name")
+    after=$(count_of "$2" "$name")
+    if ! rule_allows "$(count_rule "$name")" "$before" "$after"; then
+      printf '%s %s->%s\n' "$name" "${before:-missing}" "${after:-missing}"
+    fi
+  done
+  return 0
+}
+
+# check_rows NAME BEFORE-FILE AFTER-FILE records the row-count check and names what moved.
+check_rows() {
+  drift=$(row_drift "$2" "$3")
+  if [ -z "$drift" ]; then
+    check "$1" 0 "row counts unchanged where they must be (snapshots, candles, restarts and heartbeats may grow)"
+  else
+    check "$1" 1 "$(printf '%s' "$drift" | tr '\n' ';')"
+  fi
 }
 
 wait_healthy() {
@@ -207,7 +270,7 @@ case "${1:-}" in
     state=$(api GET /operator/kill-switch operator state || echo unavailable)
     check app-restart-kill-switch "$(ok test "$state" = "$marker" -a "$marker" != running)" "state=$state"
     counts > "$state_dir/after-app-restart.txt"
-    check app-restart-rows "$(ok same_rows "$state_dir/before.txt" "$state_dir/after-app-restart.txt")" "row counts unchanged"
+    check_rows app-restart-rows "$state_dir/before.txt" "$state_dir/after-app-restart.txt"
     record_recovery app-restart
     finish before-reboot
     ;;
@@ -222,7 +285,7 @@ case "${1:-}" in
     state=$(api GET /operator/kill-switch operator state || echo unavailable)
     check reboot-kill-switch "$(ok test "$state" = "$marker" -a "$marker" != running)" "state=$state"
     counts > "$state_dir/after-reboot.txt"
-    check reboot-rows "$(ok same_rows "$state_dir/before.txt" "$state_dir/after-reboot.txt")" "row counts unchanged"
+    check_rows reboot-rows "$state_dir/before.txt" "$state_dir/after-reboot.txt"
     record_recovery reboot
     original=$(cat "$state_dir/original-kill-switch")
     if [ "$failures" -eq 0 ] && [ "$original" = running ]; then
