@@ -14,6 +14,7 @@ from typing import Any
 
 from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, Response
+from risk.engine import RiskLimits
 
 from api.diagnostics import DEFAULT_LIMIT, REFUSAL, build_diagnostics, permitted
 from api.operator import OperatorState
@@ -24,7 +25,7 @@ from api.routes import (
     _page,
     templates,
 )
-from api.system_view import build_system
+from api.system_view import build_system, describe_limits
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -47,6 +48,10 @@ async def operator_system(request: Request) -> Response:
         diagnostics=await _diagnostics(request, state),
         reconcile_interval=getattr(scheduler, "interval_seconds", None),
         persistence_configured=getattr(request.app.state, "diagnostics", None) is not None,
+    )
+    live = getattr(request.app.state, "live_limits", None)
+    view["risk_limits"] = describe_limits(
+        live.risk if live else RiskLimits(), live.order_quantities if live else None
     )
     return templates.TemplateResponse(
         request=request,

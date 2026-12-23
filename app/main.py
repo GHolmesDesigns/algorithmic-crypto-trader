@@ -67,6 +67,7 @@ from portfolio.scheduler import ScheduledReconciler, UnavailableRun
 from portfolio.store import SqlAlchemyPortfolioStore
 from risk.kill_switch import KillSwitch
 from risk.kill_switch_journal import SqlAlchemyKillSwitchJournal
+from risk.live_limits import load_live_limits
 
 from app.heartbeat import HeartbeatScheduler
 from app.paper_runtime import parse_paper_symbols, start_paper_runtime
@@ -107,6 +108,8 @@ def create_app(
     """
 
     startup_settings = settings or load_startup_settings()
+    # Live mode refuses to start without every limit written down (#222).
+    live_limits = load_live_limits() if startup_settings.trading_mode is TradingMode.LIVE else None
     application = FastAPI(
         title="Algorithmic Crypto Trader",
         version=application_version(),
@@ -124,6 +127,7 @@ def create_app(
     switch_path = os.environ.get("KILL_SWITCH_FILE")
     application.state.kill_switch = KillSwitch(Path(switch_path) if switch_path else None)
     application.state.startup_settings = startup_settings
+    application.state.live_limits = live_limits
     application.state.operator_state = OperatorState(
         settings=startup_settings,
         kill_switch=application.state.kill_switch,

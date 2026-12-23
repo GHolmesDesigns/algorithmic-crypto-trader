@@ -36,7 +36,7 @@ from risk.kill_switch import KillSwitch
 from strategy.reference import MovingAverageCrossStrategy
 
 from tests.gate_support import PARITY_WINDOWS, paper_cycle, state_at
-from tests.operator_support import REARM, journaled_app
+from tests.operator_support import LIVE_LIMIT_ENV, REARM, journaled_app
 
 ROOT = Path(__file__).parents[1]
 CANDLES = PARITY_WINDOWS["calm_range"]
@@ -380,6 +380,8 @@ async def test_live_service_startup_stops_before_recovery_with_a_view_only_key(
     tmp_path, monkeypatch
 ) -> None:
     monkeypatch.setenv("KILL_SWITCH_FILE", str(tmp_path / "kill-switch.json"))
+    for name, value in LIVE_LIMIT_ENV.items():
+        monkeypatch.setenv(name, value)
     broker = coinbase_with_permissions(can_view=True, can_trade=False, can_transfer=False)
     application = create_app(LIVE, broker=broker, recover_on_start=True)
     with pytest.raises(StartupGuardError, match="trade-capable"):

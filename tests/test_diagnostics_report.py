@@ -50,7 +50,7 @@ from sqlalchemy import create_engine, func, select, update
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import sessionmaker
 
-from tests.operator_support import sqlite_settings
+from tests.operator_support import LIVE_LIMIT_ENV, sqlite_settings
 from tests.test_order_closure import Venue, seed_order, venue_order
 
 OPERATOR_TOKEN = "operator-secret-diag-3c1d"
@@ -476,8 +476,10 @@ async def test_without_a_database_the_report_still_gives_the_kill_switch_and_rec
     ],
 )
 async def test_the_report_refuses_live_mode_and_a_trade_capable_scope(
-    tmp_path, mode, scope
+    tmp_path, monkeypatch, mode, scope
 ) -> None:
+    for name, value in LIVE_LIMIT_ENV.items():
+        monkeypatch.setenv(name, value)
     venue = RoundingVenue()
     application, factory = diagnostics_app(tmp_path, venue, mode, scope)
     seed_order(factory)
