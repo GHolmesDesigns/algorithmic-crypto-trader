@@ -1,4 +1,8 @@
-"""Paper-only orchestration for live public market data and the real trading path."""
+"""Orchestration for public market data and the trading path, in ``paper`` and ``live``.
+
+One cycle serves both modes. ``live`` differs only in what it requires before starting and in
+where its symbols, order sizes, and risk limits come from (#223).
+"""
 
 from __future__ import annotations
 
@@ -8,7 +12,7 @@ import os
 import re
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -37,6 +41,8 @@ from data.validation import MarketDataValidationError, MarketDataValidator
 from db.session import create_database_engine, create_session_factory
 from execution.audit import SqlAlchemyAuditStore
 from risk.engine import ExchangeConstraints, RiskLimits
+from risk.kill_switch import KillSwitchState
+from risk.live_limits import LiveLimits
 from strategy.reference import MovingAverageCrossStrategy
 
 from app.trading import BrokerRiskInputs, CycleOutcome, CycleStatus, TradingCycle
@@ -122,6 +128,21 @@ class ExchangeRulesUnavailable(StartupInputUnavailable):
         )
 
 
+def live_runtime_environ(environ: Mapping[str, str], limits: LiveLimits) -> dict[str, str]:
+    """``live`` trades exactly the symbols and sizes in ``LIVE_ORDER_QUANTITIES``.
+
+    ``PAPER_SYMBOLS`` and the paper order sizes are replaced, never merged, so a paper setting
+    cannot add a symbol or size a real order. The strategy and data settings keep their names.
+    """
+
+    quantities = limits.order_quantities
+    return {
+        **environ,
+        "PAPER_SYMBOLS": ",".join(quantities),
+        "PAPER_ORDER_QUANTITIES": ",".join(f"{s}:{q}" for s, q in quantities.items()),
+    }
+
+
 class CycleRunner(Protocol):
     on_halt: Callable[[str], Awaitable[None]] | None
 
@@ -179,6 +200,8 @@ class PaperRuntimeConfig:
     reconnect_storm_window: timedelta
     reconnect_storm_alert_interval: timedelta
     reconnect_healthy_period: timedelta
+    # "paper" or "live", for the messages an operator reads.
+    label: str = "paper"
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str]) -> PaperRuntimeConfig:
@@ -287,10 +310,10 @@ class PaperRuntime:
             await self._load()
         except StartupInputUnavailable as exc:
             self._record_unavailable(exc)
-            self.task = asyncio.create_task(self._run(exc), name="paper-market-data")
+            self.task = asyncio.create_task(self._run(exc), name="market-data")
             return
         self._record_feed_starting()
-        self.task = asyncio.create_task(self._run(), name="paper-market-data")
+        self.task = asyncio.create_task(self._run(), name="market-data")
 
     async def _load(self) -> None:
         if self.load_rules is not None:
@@ -411,8 +434,9 @@ class PaperRuntime:
                 self._record_unavailable(exc)
                 unavailable = exc
             except Exception:
-                logger.exception("paper market-data runtime stopped")
-                self.operator.kill_switch.trip("paper market-data runtime stopped")
+                reason = f"{self.config.label} market-data runtime stopped"
+                logger.exception(reason)
+                self.operator.kill_switch.trip(reason)
                 self.operator.heartbeat(
                     "primary", status="unhealthy", detail="market-data task stopped"
                 )
@@ -442,7 +466,7 @@ class PaperRuntime:
                 await self.rest_client.close()
             finally:
                 self.engine.dispose()
-                self.operator.set_runtime("stopped", "paper runtime stopped")
+                self.operator.set_runtime("stopped", f"{self.config.label} runtime stopped")
 
     async def on_disconnect(self, at: datetime, reason: DisconnectReason) -> None:
         # Count the drop before the journal write so a journal failure can neither hide it from the
@@ -569,8 +593,9 @@ class PaperRuntime:
                 )
             )
         except Exception:
-            logger.exception("paper trading cycle failed unexpectedly")
-            self.operator.kill_switch.trip("paper trading cycle failed unexpectedly")
+            reason = f"{self.config.label} trading cycle failed unexpectedly"
+            logger.exception(reason)
+            self.operator.kill_switch.trip(reason)
             self.operator.heartbeat(
                 "primary", status="unhealthy", detail="trading cycle failed unexpectedly"
             )
@@ -639,30 +664,48 @@ async def start_paper_runtime(
     rest_client: CoinbaseRESTClient | None = None,
     ingestor: CoinbaseWebSocketIngestor | None = None,
 ) -> PaperRuntime | None:
-    """Start issue #51's runtime only for paper mode with a configured broker."""
+    """Start the trading runtime in ``paper`` or ``live``, when it is explicitly enabled.
+
+    ``live`` also needs a clean start: a kill switch that is not halted and no unresolved order.
+    Otherwise the app stays up for the operator and trades nothing until it is restarted.
+    """
 
     settings = application.state.startup_settings
     operator: OperatorState = application.state.operator_state
-    if settings.trading_mode is not TradingMode.PAPER:
-        operator.set_runtime("disabled", "live market runtime is paper-only")
+    if settings.trading_mode not in {TradingMode.PAPER, TradingMode.LIVE}:
+        operator.set_runtime("disabled", "the market runtime runs only in paper or live mode")
         return None
+    live = settings.trading_mode is TradingMode.LIVE
+    label = "live" if live else "paper"
     if operator.broker is None:
-        operator.set_runtime("disabled", "paper runtime requires a configured broker")
-        operator.heartbeat("primary", status="unhealthy", detail="paper broker is not configured")
+        operator.set_runtime("disabled", f"{label} runtime requires a configured broker")
+        operator.heartbeat(
+            "primary", status="unhealthy", detail=f"{label} broker is not configured"
+        )
         return None
     if not hasattr(application.state, "execution") or not hasattr(
         application.state, "trading_lock"
     ):
-        raise StartupGuardError("paper runtime requires scheduled reconciliation")
+        raise StartupGuardError(f"{label} runtime requires scheduled reconciliation")
 
     values = os.environ if environ is None else environ
-    enabled = values.get("PAPER_RUNTIME_ENABLED", "0").strip().lower()
+    flag = "LIVE_RUNTIME_ENABLED" if live else "PAPER_RUNTIME_ENABLED"
+    enabled = values.get(flag, "0").strip().lower()
     if enabled not in {"0", "1", "false", "true"}:
-        raise StartupGuardError("PAPER_RUNTIME_ENABLED must be true or false")
+        raise StartupGuardError(f"{flag} must be true or false")
     if enabled in {"0", "false"}:
-        operator.set_runtime("disabled", "PAPER_RUNTIME_ENABLED is false")
+        operator.set_runtime("disabled", f"{flag} is false")
         return None
-    config = PaperRuntimeConfig.from_env(values)
+    live_limits: LiveLimits | None = application.state.live_limits if live else None
+    if live:
+        if live_limits is None:
+            raise StartupGuardError("live runtime requires the live limits")
+        values = live_runtime_environ(values, live_limits)
+        refusal = _live_start_refusal(application, values)
+        if refusal is not None:
+            await _refuse_live_start(operator, refusal)
+            return None
+    config = replace(PaperRuntimeConfig.from_env(values), label=label)
     broker = operator.broker
     # Empty until every symbol's own limits are known, and the risk gate refuses a symbol
     # without limits, so none is ever traded unchecked or with another symbol's numbers.
@@ -690,7 +733,9 @@ async def start_paper_runtime(
         cooldown=config.cooldown,
         loss_state_path=config.loss_state_path,
     )
-    limits = RiskLimits(max_quote_age_seconds=broker.capabilities.max_quote_age_seconds)
+    limits = (live_limits.risk if live_limits else RiskLimits()).model_copy(
+        update={"max_quote_age_seconds": broker.capabilities.max_quote_age_seconds}
+    )
     cycle = TradingCycle(
         strategy=strategy,
         execution=application.state.execution,
@@ -727,6 +772,41 @@ async def start_paper_runtime(
         raise
     application.state.paper_runtime = runtime
     return runtime
+
+
+def _live_start_refusal(application, environ: Mapping[str, str]) -> str | None:
+    """Why ``live`` must not start trading now, or ``None``."""
+
+    flag = environ.get("TRADING_KILL_SWITCH_FILE", "").strip()
+    kill_switch = application.state.kill_switch
+    kill_switch.sync_external_state(env=environ, flag_path=Path(flag) if flag else None)
+    if kill_switch.state is KillSwitchState.HALTED:
+        return "the kill switch is halted"
+    try:
+        pending = application.state.execution.store.pending()
+    except Exception:
+        logger.exception("persisted orders could not be read before starting live trading")
+        return "persisted orders could not be read"
+    if pending:
+        return f"{len(pending)} order(s) are unresolved"
+    return None
+
+
+async def _refuse_live_start(operator: OperatorState, reason: str) -> None:
+    logger.error("live trading not started: %s", reason)
+    operator.set_runtime("disabled", f"{reason}; live trading not started")
+    operator.heartbeat("primary", status="unhealthy", detail="live trading not started")
+    try:
+        await operator.emit_alert(
+            Alert(
+                condition="live_runtime_refused",
+                severity="critical",
+                message=f"Live trading did not start: {reason}. Resolve this, re-arm if the "
+                "kill switch is halted, then restart the app",
+            )
+        )
+    except Exception:
+        logger.exception("alert delivery path failed condition=live_runtime_refused")
 
 
 async def resolve_constraints(

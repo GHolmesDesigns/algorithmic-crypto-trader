@@ -14,6 +14,7 @@
     </style>
   </head>
   <body>
+    {% if view.header.mode == "live" %}<p class="live-banner"><strong>LIVE</strong> · Orders here use real money.</p>{% endif %}
     <a class="skip-link" href="#main">Skip to main content</a>
     {% include "operator_fragment.html" %}
   </body>

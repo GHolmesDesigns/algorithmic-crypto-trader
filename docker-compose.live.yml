@@ -1,0 +1,28 @@
+# Opt-in live trading. Nothing uses this file unless it is named on the command line:
+#
+#   docker compose -f docker-compose.yml -f deploy/docker-compose.vps.yml \
+#     -f docker-compose.live.yml up -d
+#
+# Name it last so it wins. The server file supplies the operator tokens and local port. This
+# replaces the running paper containers, so paper stops while live runs.
+#
+# LIVE_CONFIRMATION, the Coinbase credential, and every LIVE_* limit must still be supplied, and
+# LIVE_RUNTIME_ENABLED=1 is needed before anything trades. Live keeps its own database, kill
+# switch, and loss-limit volumes, so paper history never becomes a live baseline.
+# Enabling live is owner-run and gated by #13. Read docs/live-risk-limits.md first.
+services:
+  db:
+    volumes:
+      - live-postgres-data:/var/lib/postgresql/data
+  app:
+    environment:
+      TRADING_MODE: live
+      CREDENTIAL_SCOPE: trade
+      BROKER_PROVIDER: coinbase
+      LIVE_CONFIRMATION: ${LIVE_CONFIRMATION:-}
+    volumes:
+      - live-kill-switch-data:/var/lib/trader
+
+volumes:
+  live-postgres-data:
+  live-kill-switch-data:

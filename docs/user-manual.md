@@ -944,6 +944,7 @@ yourself.
 | `LIVE_MIN_CASH_RESERVE` | empty | Required in `live`, positive; the start is refused otherwise. Dollars a buy must leave untouched. |
 | `LIVE_MAX_DAILY_LOSS` | empty | Required in `live`, positive; the start is refused otherwise. Daily loss in dollars after which buying stops. |
 | `LIVE_MAX_DRAWDOWN` | empty | Required in `live`, positive; the start is refused otherwise. Fall from the peak, as a fraction below 1, after which buying stops. |
+| `LIVE_RUNTIME_ENABLED` | `0` | Starts the live trading loop only in `live` mode with every startup guard met. It trades exactly the coins in `LIVE_ORDER_QUANTITIES`; `PAPER_SYMBOLS` and the paper order sizes are ignored. Strategy, history, slippage, minimum order value, and cooldown settings keep their `PAPER_` names and apply to both modes. |
 | `LIVE_ORDER_QUANTITIES` | empty | Required in `live`, positive; the start is refused otherwise. Order size per coin. Must name the same coins as `LIVE_MAX_SYMBOL_POSITIONS` and not exceed their limits. |
 | `DATABASE_URL` | local PostgreSQL URL | SQLAlchemy URL. Production uses PostgreSQL; SQLite is limited to tests and portable backtest/replay archives. |
 | `APP_ENV` | unset | Only `test` or `archive` changes behavior: either permits a SQLite `DATABASE_URL` outside `backtest` and `replay`, for isolated tests and portable archives. Leave it unset in deployments. |
@@ -1245,6 +1246,24 @@ During implementation:
 Open a draft pull request only after the claimed scope is implemented and
 locally checked. Do not merge, release, deploy, or enable live trading unless
 the card and the user explicitly authorize that next step.
+
+## Live trading loop
+
+In `live` mode the app runs the same strategy, risk, and execution cycle as paper, against
+Coinbase. Running it is owner-run and not authorized until #13 is complete.
+
+- The default Compose stack cannot start in `live`: it never passes `LIVE_CONFIRMATION`. The
+  opt-in override is named last, after the server file that supplies the operator tokens:
+  `docker compose -f docker-compose.yml -f deploy/docker-compose.vps.yml -f docker-compose.live.yml up -d`.
+  It keeps a separate database, kill switch, and loss-limit state, and replaces the running
+  paper containers.
+- Nothing trades until `LIVE_RUNTIME_ENABLED=1`.
+- The loop does not start when the kill switch is halted or an order is unresolved. The app stays
+  up, sends `live_runtime_refused`, and needs a restart after you resolve it and re-arm. A first
+  start on an empty database halts because it has no portfolio baseline, so expect one review,
+  re-arm, and restart.
+- A symbol whose Coinbase product cannot take market orders refuses the start.
+- Every operator page shows a **LIVE** banner.
 
 ## Deployment and recovery
 
