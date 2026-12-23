@@ -938,6 +938,13 @@ yourself.
 | `TRADING_MODE` | `backtest` | One of `backtest`, `replay`, `paper`, or `live`. |
 | `CREDENTIAL_SCOPE` | `none` | One of `none`, `view`, or `trade`. `trade` is refused outside `live`. |
 | `LIVE_CONFIRMATION` | empty | Must equal `I_UNDERSTAND_LIVE_TRADING` in `live`; necessary but not sufficient authorization. |
+| `LIVE_MAX_TRADE_NOTIONAL` | empty | Required in `live`, positive; the start is refused otherwise. Largest single trade, in dollars. |
+| `LIVE_MAX_SYMBOL_POSITIONS` | empty | Required in `live`, positive; the start is refused otherwise. Largest position per coin, in coins, like `BTC-USD:0.001,ETH-USD:0.02`. |
+| `LIVE_MAX_AGGREGATE_ALLOCATION` | empty | Required in `live`, positive; the start is refused otherwise. Largest total held across coins, in dollars. |
+| `LIVE_MIN_CASH_RESERVE` | empty | Required in `live`, positive; the start is refused otherwise. Dollars a buy must leave untouched. |
+| `LIVE_MAX_DAILY_LOSS` | empty | Required in `live`, positive; the start is refused otherwise. Daily loss in dollars after which buying stops. |
+| `LIVE_MAX_DRAWDOWN` | empty | Required in `live`, positive; the start is refused otherwise. Fall from the peak, as a fraction below 1, after which buying stops. |
+| `LIVE_ORDER_QUANTITIES` | empty | Required in `live`, positive; the start is refused otherwise. Order size per coin. Must name the same coins as `LIVE_MAX_SYMBOL_POSITIONS` and not exceed their limits. |
 | `DATABASE_URL` | local PostgreSQL URL | SQLAlchemy URL. Production uses PostgreSQL; SQLite is limited to tests and portable backtest/replay archives. |
 | `APP_ENV` | unset | Only `test` or `archive` changes behavior: either permits a SQLite `DATABASE_URL` outside `backtest` and `replay`, for isolated tests and portable archives. Leave it unset in deployments. |
 | `LOG_LEVEL` | `INFO` | Application log level. Secret-bearing fields are redacted by the logging layer. |

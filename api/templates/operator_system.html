@@ -256,6 +256,20 @@
           </div>
         </section>
 
+        <section id="limits" class="block" aria-labelledby="limits-heading">
+          <div class="block-head">
+            <h2 id="limits-heading">Risk limits</h2>
+            <p class="block-note">The size and loss limits the risk engine checks. {{ view.risk_limits.source }} A sell is never blocked by the allocation, reserve, loss or drawdown limits.</p>
+          </div>
+          <div class="panel">
+            <dl class="facts">
+              {%- for label, value in view.risk_limits.rows %}
+              <div><dt>{{ label }}</dt><dd>{{ value }}</dd></div>
+              {%- endfor %}
+            </dl>
+          </div>
+        </section>
+
         <section id="history" class="block" aria-labelledby="history-heading">
           <div class="block-head">
             <h2 id="history-heading">Alerts and safety history</h2>

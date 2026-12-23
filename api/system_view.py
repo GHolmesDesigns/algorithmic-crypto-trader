@@ -14,7 +14,10 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from typing import Any
+
+from risk.engine import RiskLimits
 
 from api.dashboard import (
     _ORDER,
@@ -61,6 +64,30 @@ class Step:
     detail: str
     stamp: Stamp | None = None
     links: tuple[tuple[str, str], ...] = ()
+
+
+def describe_limits(
+    limits: RiskLimits, order_quantities: Mapping[str, Decimal] | None
+) -> dict[str, Any]:
+    """The size and loss limits the risk engine applies, as labelled text."""
+
+    positions = limits.symbol_position_limits
+    rows = [
+        ("Largest single trade", f"${limits.max_trade_notional:f}"),
+        ("Total allocation", f"${limits.max_aggregate_allocation:f}"),
+        ("Cash kept in reserve", f"${limits.min_cash_reserve:f}"),
+        ("Daily loss", f"${limits.max_daily_loss:f}"),
+        ("Drawdown", f"{(limits.max_drawdown * 100):f}%"),
+    ]
+    if positions is None:
+        rows.append(("Position per coin", f"{limits.max_symbol_position:f} coins"))
+    else:
+        rows += [(f"{symbol} position", f"{value:f}") for symbol, value in positions.items()]
+    rows += [
+        (f"{symbol} order size", f"{value:f}") for symbol, value in (order_quantities or {}).items()
+    ]
+    source = "Built-in defaults." if positions is None else "Set by the live settings."
+    return {"source": source, "rows": rows}
 
 
 def build_system(

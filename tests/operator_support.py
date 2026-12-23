@@ -57,3 +57,15 @@ def history_app(tmp_path: Path, mode: TradingMode = TradingMode.BACKTEST, **opti
     attach_kill_switch_journal(application)
     attach_history(application)
     return application
+
+
+# A live app does not start without every limit written down (#222).
+LIVE_LIMIT_ENV = {
+    "LIVE_MAX_TRADE_NOTIONAL": "10",
+    "LIVE_MAX_SYMBOL_POSITIONS": "BTC-USD:0.001",
+    "LIVE_MAX_AGGREGATE_ALLOCATION": "10",
+    "LIVE_MIN_CASH_RESERVE": "10",
+    "LIVE_MAX_DAILY_LOSS": "10",
+    "LIVE_MAX_DRAWDOWN": "0.05",
+    "LIVE_ORDER_QUANTITIES": "BTC-USD:0.0001",
+}

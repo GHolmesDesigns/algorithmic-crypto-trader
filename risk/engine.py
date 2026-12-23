@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import datetime
 from decimal import Decimal
 from uuid import UUID
@@ -56,6 +57,9 @@ class RiskLimits(FrozenModel):
     max_open_positions: int = 5
     max_trade_notional: Decimal = Decimal("1000")
     max_symbol_position: Decimal = Decimal("1")
+    # Per-coin position limits. When set, they replace ``max_symbol_position`` and a symbol
+    # without an entry may not be bought (#222).
+    symbol_position_limits: Mapping[str, Decimal] | None = None
     max_aggregate_allocation: Decimal = Decimal("10000")
     min_cash_reserve: Decimal = Decimal("100")
     max_daily_loss: Decimal = Decimal("100")
@@ -175,8 +179,14 @@ def evaluate(signal: Signal, inputs: RiskInputs, limits: RiskLimits | None = Non
         return _reject(
             signal, "symbol_position", "sell exceeds the held position; shorting is not supported"
         )
-    if buying and inputs.symbol_position + signal.quantity > config.max_symbol_position:
-        return _reject(signal, "symbol_position", "per-symbol position limit reached")
+    if buying:
+        limit = (
+            config.max_symbol_position
+            if config.symbol_position_limits is None
+            else config.symbol_position_limits.get(signal.symbol)
+        )
+        if limit is None or inputs.symbol_position + signal.quantity > limit:
+            return _reject(signal, "symbol_position", "per-symbol position limit reached")
 
     if inputs.aggregate_allocation is None or (
         buying and inputs.aggregate_allocation + notional > config.max_aggregate_allocation
