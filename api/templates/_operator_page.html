@@ -17,6 +17,7 @@
   </head>
   <body>
     <a class="skip-link" href="#main">Skip to main content</a>
+    {% if page.mode == "live" %}<p class="live-banner"><strong>LIVE</strong> · Orders here use real money.</p>{% endif %}
     <div class="page shell{% block page_class %}{% endblock %}">
 {% set workspace_page_name = self.page_name() %}
 {% include "_operator_workspace_header.html" %}

@@ -23,6 +23,7 @@ from risk.kill_switch import KillSwitch
 
 ROOT = Path(__file__).parents[1]
 COMPOSE_FILES = (ROOT / "docker-compose.yml", ROOT / "deploy" / "docker-compose.vps.yml")
+LIVE_OVERRIDE = ROOT / "docker-compose.live.yml"
 
 # Documented, but never handed to a container: live activation is its own card (#13), and APP_ENV
 # relaxes the database guard for tests and archives.
@@ -127,3 +128,16 @@ def test_the_environment_kill_switch_cannot_rearm_a_halt() -> None:
     environment = container_environment(TRADING_KILL_SWITCH="running")
 
     assert switch.sync_external_state(env=environment) is KillSwitchState.HALTED
+
+
+def test_only_the_opt_in_override_can_start_live() -> None:
+    for path in COMPOSE_FILES:
+        assert "LIVE_CONFIRMATION:" not in path.read_text(encoding="utf-8"), path.name
+    override = LIVE_OVERRIDE.read_text(encoding="utf-8")
+    # The override passes the confirmation through and never supplies it.
+    assert "LIVE_CONFIRMATION: ${LIVE_CONFIRMATION:-}" in override
+    assert "I_UNDERSTAND_LIVE_TRADING" not in override
+    assert "LIVE_RUNTIME_ENABLED" not in override.split("services:")[1]
+    # Live never shares paper's database, kill switch, or loss-limit state.
+    assert "live-postgres-data:/var/lib/postgresql/data" in override
+    assert "live-kill-switch-data:/var/lib/trader" in override

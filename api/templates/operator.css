@@ -2012,3 +2012,12 @@ time,
     stroke: GrayText;
   }
 }
+
+.live-banner {
+  margin: 0;
+  padding: 8px 16px;
+  border-bottom: 2px solid var(--crit);
+  background: var(--crit-soft);
+  color: var(--crit);
+  text-align: center;
+}

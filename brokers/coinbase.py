@@ -58,7 +58,7 @@ from brokers.http import (
     log_provider_failure,
     replacement_quantity,
 )
-from brokers.interface import BrokerCapabilities, BrokerInterface
+from brokers.interface import BrokerCapabilities, BrokerInterface, SymbolRules
 
 logger = logging.getLogger(__name__)
 
@@ -248,7 +248,10 @@ class CoinbaseBroker(BrokerInterface):
         await self._http.close()
 
     async def get_quote(self, symbol: str) -> Quote:
-        payload = await self._public("GET", f"/products/{symbol}/ticker")
+        # Only the /market/ paths are public; /products/... needs a signed request.
+        payload = await self._public(
+            "GET", f"/market/products/{symbol}/ticker", params={"limit": 1}
+        )
         raw = _unwrap(payload, "ticker")
         return Quote(
             symbol=symbol,
@@ -256,6 +259,27 @@ class CoinbaseBroker(BrokerInterface):
             ask=_decimal(raw.get("best_ask")),
             as_of=_timestamp(raw.get("timestamp")),
             source="coinbase-advanced-trade",
+        )
+
+    async def get_symbol_rules(self, symbol: str) -> SymbolRules | None:
+        """Read Get Public Product (no credentials): Coinbase's limits for one symbol.
+
+        ``None`` when the product cannot take a market order now. An answer about another
+        product is not an outage, so it is a plain ``ProviderError``.
+        """
+
+        raw = await self._public("GET", f"/market/products/{symbol}")
+        if not isinstance(raw, Mapping) or raw.get("product_id") != symbol:
+            raise ProviderError("Coinbase product details named another product")
+        blocked = ("is_disabled", "trading_disabled", "cancel_only", "limit_only", "auction_mode")
+        if any(raw.get(name) is not False for name in blocked):
+            return None
+        return SymbolRules(
+            symbol=symbol,
+            min_quantity=_decimal(raw.get("base_min_size")),
+            quantity_increment=_decimal(raw.get("base_increment")),
+            price_increment=_decimal(raw.get("price_increment") or raw.get("quote_increment")),
+            min_notional=_optional_decimal(raw.get("quote_min_size")),
         )
 
     async def get_balances(self) -> tuple[Balance, ...]:

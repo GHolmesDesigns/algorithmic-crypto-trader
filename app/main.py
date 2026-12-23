@@ -303,7 +303,11 @@ def start_watch_feed(application: FastAPI, *, environ=None) -> Callable[[], Awai
     session_factory = create_session_factory(engine)
     setting = SqlAlchemyFeedSetting(session_factory)
     client: CoinbaseRESTClient = application.state.watch_client
-    trading_symbols = parse_paper_symbols(values)
+    live_limits = application.state.live_limits
+    # The watch feed leaves out whatever the trading path already collects.
+    trading_symbols = (
+        tuple(live_limits.order_quantities) if live_limits else parse_paper_symbols(values)
+    )
 
     def build() -> tuple[WatchOnlyFeed, Callable[[], None]]:
         feed = WatchOnlyFeed(

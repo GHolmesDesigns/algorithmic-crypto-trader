@@ -4,8 +4,8 @@ Live mode starts only when every limit below is set and positive (#222). There a
 for them in `live`; a missing, zero, negative or unreadable value refuses the start and names the
 setting. The meaning of each is in the [configuration reference](user-manual.md#configuration-reference).
 
-Setting these does not enable live trading. #13 and a separate owner decision do that, and the
-live trading loop itself is #223.
+Setting these does not enable live trading. #13 and a separate owner decision do that. The live
+trading loop (#223) stays off until `LIVE_RUNTIME_ENABLED=1`.
 
 ## Approved starting values
 
